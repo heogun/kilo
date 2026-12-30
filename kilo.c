@@ -32,6 +32,11 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+// Kilo는 한 파일을 편집하는 터미널 편집기다.
+// curses 없이 VT100 제어 문자를 직접 보낸다.
+// 흐름을 따라가려면 main에서 시작해 화면 갱신과 키 입력 처리를 번갈아 살펴본다.
+// 파일의 원문, 탭을 펼친 표시용 문자열, 구문 강조 정보는 줄마다 따로 보관한다.
+
 #define KILO_VERSION "0.0.1"
 
 #ifdef __linux__
@@ -54,20 +59,22 @@
 #include <fcntl.h>
 #include <signal.h>
 
-/* Syntax highlight types */
+// 표시할 바이트마다 강조 종류 하나를 기록한다.
+// 실제 색상은 editorSyntaxToColor에서 정한다.
 #define HL_NORMAL 0
 #define HL_NONPRINT 1
-#define HL_COMMENT 2   /* Single line comment. */
-#define HL_MLCOMMENT 3 /* Multi-line comment. */
+#define HL_COMMENT 2   /* 한 줄 주석 */
+#define HL_MLCOMMENT 3 /* 여러 줄 주석 */
 #define HL_KEYWORD1 4
 #define HL_KEYWORD2 5
 #define HL_STRING 6
 #define HL_NUMBER 7
-#define HL_MATCH 8      /* Search match. */
+#define HL_MATCH 8      /* 검색 결과 */
 
 #define HL_HIGHLIGHT_STRINGS (1<<0)
 #define HL_HIGHLIGHT_NUMBERS (1<<1)
 
+// 파일 이름 패턴, 키워드, 주석 구분자, 강조 옵션을 언어별로 묶는다.
 struct editorSyntax {
     char **filematch;
     char **keywords;
@@ -77,40 +84,44 @@ struct editorSyntax {
     int flags;
 };
 
-/* This structure represents a single line of the file we are editing. */
+// 편집 중인 한 줄이다. 저장할 때는 chars를, 화면을 그리거나
+// 검색할 때는 render를 쓴다.
 typedef struct erow {
-    int idx;            /* Row index in the file, zero-based. */
-    int size;           /* Size of the row, excluding the null term. */
-    int rsize;          /* Size of the rendered row. */
-    char *chars;        /* Row content. */
-    char *render;       /* Row content "rendered" for screen (for TABs). */
-    unsigned char *hl;  /* Syntax highlight type for each character in render.*/
-    int hl_oc;          /* Row had open comment at end in last syntax highlight
-                           check. */
+    int idx;            /* 파일 안의 줄 번호(0부터 시작) */
+    int size;           /* 널 문자를 제외한 원문의 바이트 수 */
+    int rsize;          /* 탭을 펼친 뒤의 바이트 수 */
+    char *chars;        /* 탭을 보존한 원문 */
+    char *render;       /* 화면에 표시할 문자열 */
+    unsigned char *hl;  /* render의 각 바이트에 대응하는 강조 종류 */
+    int hl_oc;          /* 직전 검사에서 여러 줄 주석이 다음 줄까지 이어졌는가 */
 } erow;
 
 typedef struct hlcolor {
     int r,g,b;
 } hlcolor;
 
+// 파일 좌표는 화면 안의 커서 위치에 스크롤한 양을 더해 구한다.
+// 예를 들어 첫 표시 줄이 rowoff라면 커서가 있는 줄은 rowoff + cy다.
 struct editorConfig {
-    int cx,cy;  /* Cursor x and y position in characters */
-    int rowoff;     /* Offset of row displayed. */
-    int coloff;     /* Offset of column displayed. */
-    int screenrows; /* Number of rows that we can show */
-    int screencols; /* Number of cols that we can show */
-    int numrows;    /* Number of rows */
-    int rawmode;    /* Is terminal raw mode enabled? */
-    erow *row;      /* Rows */
-    int dirty;      /* File modified but not saved. */
-    char *filename; /* Currently open filename */
+    int cx,cy;  /* 화면 기준 커서 위치 */
+    int rowoff;     /* 화면 첫 줄에 해당하는 파일의 줄 번호 */
+    int coloff;     /* 왼쪽으로 숨긴 열 수 */
+    int screenrows; /* 상태 표시 영역을 제외한 줄 수 */
+    int screencols; /* 한 줄에 표시할 수 있는 열 수 */
+    int numrows;    /* 파일 전체의 줄 수 */
+    int rawmode;    /* 터미널을 직접 제어하는 모드인지 표시 */
+    erow *row;      /* 파일의 모든 줄을 담은 동적 배열 */
+    int dirty;      /* 0이 아니면 저장하지 않은 변경이 있음 */
+    char *filename; /* 편집 중인 파일의 경로 */
     char statusmsg[80];
     time_t statusmsg_time;
-    struct editorSyntax *syntax;    /* Current syntax highlight, or NULL. */
+    struct editorSyntax *syntax;    /* 현재 언어 규칙. 없으면 NULL */
 };
 
 static struct editorConfig E;
 
+// 제어 키는 입력 바이트 값을 그대로 쓴다.
+// 여러 바이트가 필요한 특수 키만 별도 번호로 바꾼다.
 enum KEY_ACTION{
         KEY_NULL = 0,       /* NULL */
         CTRL_C = 3,         /* Ctrl-c */
@@ -125,8 +136,8 @@ enum KEY_ACTION{
         CTRL_U = 21,        /* Ctrl-u */
         ESC = 27,           /* Escape */
         BACKSPACE =  127,   /* Backspace */
-        /* The following are just soft codes, not really reported by the
-         * terminal directly. */
+        // 아래 값은 editorReadKey가 이스케이프 시퀀스를
+        // 해석해 돌려주는 내부 번호다.
         ARROW_LEFT = 1000,
         ARROW_RIGHT,
         ARROW_UP,
@@ -140,36 +151,24 @@ enum KEY_ACTION{
 
 void editorSetStatusMessage(const char *fmt, ...);
 
-/* =========================== Syntax highlights DB =========================
- *
- * In order to add a new syntax, define two arrays with a list of file name
- * matches and keywords. The file name matches are used in order to match
- * a given syntax with a given file name: if a match pattern starts with a
- * dot, it is matched as the last past of the filename, for example ".c".
- * Otherwise the pattern is just searched inside the filenme, like "Makefile").
- *
- * The list of keywords to highlight is just a list of words, however if they
- * a trailing '|' character is added at the end, they are highlighted in
- * a different color, so that you can have two different sets of keywords.
- *
- * Finally add a stanza in the HLDB global variable with two two arrays
- * of strings, and a set of flags in order to enable highlighting of
- * comments and numbers.
- *
- * The characters for single and multi line comments must be exactly two
- * and must be provided as well (see the C language example).
- *
- * There is no support to highlight patterns currently. */
+// 언어별 구문 강조 규칙
 
-/* C / C++ */
+// 언어를 추가하려면 파일 이름 패턴과 키워드 배열을 만들고 HLDB에 등록한다.
+// 점으로 시작하는 패턴은 파일 이름의 끝과 비교하고 나머지는 이름 안에서 찾는다.
+// 예를 들어 .c는 확장자이고 Makefile은 부분 문자열이다.
+
+// 키워드 끝에 세로줄을 붙이면 그 기호를 제외한 단어를 두 번째 색으로 강조한다.
+// 주석의 시작과 끝은 각각 두 문자로 판별한다. 정규식은 사용하지 않는다.
+
+// C와 C++에서 함께 쓰는 확장자 목록이다.
 char *C_HL_extensions[] = {".c",".h",".cpp",".hpp",".cc",NULL};
 char *C_HL_keywords[] = {
-	/* C Keywords */
+	// C 키워드
 	"auto","break","case","continue","default","do","else","enum",
 	"extern","for","goto","if","register","return","sizeof","static",
 	"struct","switch","typedef","union","volatile","while","NULL",
 
-	/* C++ Keywords */
+	// C++ 키워드
 	"alignas","alignof","and","and_eq","asm","bitand","bitor","class",
 	"compl","constexpr","const_cast","deltype","delete","dynamic_cast",
 	"explicit","export","false","friend","inline","mutable","namespace",
@@ -178,16 +177,15 @@ char *C_HL_keywords[] = {
 	"static_cast","template","this","thread_local","throw","true","try",
 	"typeid","typename","virtual","xor","xor_eq",
 
-	/* C types */
+	// 자료형은 두 번째 색으로 표시한다.
         "int|","long|","double|","float|","char|","unsigned|","signed|",
         "void|","short|","auto|","const|","bool|",NULL
 };
 
-/* Here we define an array of syntax highlights by extensions, keywords,
- * comments delimiters and flags. */
+// 파일 이름, 키워드, 주석 구분자, 옵션을 한 항목으로 연결한다.
 struct editorSyntax HLDB[] = {
     {
-        /* C / C++ */
+        // C와 C++은 같은 규칙을 사용한다.
         C_HL_extensions,
         C_HL_keywords,
         "//","/*","*/",
@@ -197,48 +195,52 @@ struct editorSyntax HLDB[] = {
 
 #define HLDB_ENTRIES (sizeof(HLDB)/sizeof(HLDB[0]))
 
-/* ======================= Low level terminal handling ====================== */
+// 터미널 설정과 키 입력
 
-static struct termios orig_termios; /* In order to restore at exit.*/
+static struct termios orig_termios; /* 종료할 때 복원할 원래 설정 */
 
+// 직접 입력 모드를 켰을 때만 원래 설정을 복원한다.
 void disableRawMode(int fd) {
-    /* Don't even check the return value as it's too late. */
+    // 종료 과정이므로 복원에 실패해도 추가 오류 처리를 하지 않는다.
     if (E.rawmode) {
         tcsetattr(fd,TCSAFLUSH,&orig_termios);
         E.rawmode = 0;
     }
 }
 
-/* Called at exit to avoid remaining in raw mode. */
+// 정상 종료 경로에서 atexit이 호출한다.
+// 셸로 돌아간 뒤에도 입력과 에코가 동작해야 한다.
 void editorAtExit(void) {
     disableRawMode(STDIN_FILENO);
 }
 
-/* Raw mode: 1960 magic shit. */
+// 터미널의 줄 편집과 단축키 처리를 끄고 편집기가 키를 한 바이트씩 직접 받는다.
 int enableRawMode(int fd) {
     struct termios raw;
 
-    if (E.rawmode) return 0; /* Already enabled. */
+    if (E.rawmode) return 0; /* 이미 바꿨다면 원래 설정을 덮어쓰지 않는다. */
     if (!isatty(STDIN_FILENO)) goto fatal;
     atexit(editorAtExit);
     if (tcgetattr(fd,&orig_termios) == -1) goto fatal;
 
-    raw = orig_termios;  /* modify the original mode */
-    /* input modes: no break, no CR to NL, no parity check, no strip char,
-     * no start/stop output control. */
+    raw = orig_termios;  /* 복원용 원본을 남기고 복사본만 바꾼다. */
+    // CR 변환, 패리티 검사, 상위 비트 제거, 소프트웨어 흐름 제어 등을 끈다.
+    // 특히 IXON을 꺼야 Ctrl-S가 출력 일시 정지 대신
+    // 편집기의 저장 명령으로 전달된다.
     raw.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
-    /* output modes - disable post processing */
+    // 출력 후처리를 끈다. 이제 줄바꿈과 커서 이동도 편집기가 직접 지정한다.
     raw.c_oflag &= ~(OPOST);
-    /* control modes - set 8 bit chars */
+    // 문자 폭을 8비트로 설정한다.
     raw.c_cflag |= (CS8);
-    /* local modes - choing off, canonical off, no extended functions,
-     * no signal chars (^Z,^C) */
+    // 입력 에코와 줄 단위 처리를 끈다.
+    // Ctrl-C나 Ctrl-Z도 신호를 발생시키지 않고 입력으로 받는다.
     raw.c_lflag &= ~(ECHO | ICANON | IEXTEN | ISIG);
-    /* control chars - set return condition: min number of bytes and timer. */
-    raw.c_cc[VMIN] = 0; /* Return each byte, or zero for timeout. */
-    raw.c_cc[VTIME] = 1; /* 100 ms timeout (unit is tens of second). */
+    // 첫 바이트를 무한히 기다리지 않아야 단독 Esc와 특수
+    // 키의 접두어를 구분할 수 있다.
+    raw.c_cc[VMIN] = 0; /* 최소 수신량을 0바이트로 둔다. */
+    raw.c_cc[VTIME] = 1; /* 0.1초 단위이므로 100ms 뒤에 시간 초과 */
 
-    /* put terminal in raw mode after flushing */
+    // 대기 중인 출력이 끝나면 읽지 않은 입력을 비우고 새 설정을 적용한다.
     if (tcsetattr(fd,TCSAFLUSH,&raw) < 0) goto fatal;
     E.rawmode = 1;
     return 0;
@@ -248,25 +250,27 @@ fatal:
     return -1;
 }
 
-/* Read a key from the terminal put in raw mode, trying to handle
- * escape sequences. */
+// 일반 키는 입력값을 그대로 돌려준다. Esc로 시작하면 뒤따르는 바이트를 읽어
+// 방향키나 페이지 이동 키를 나타내는 내부 번호로 바꾼다.
 int editorReadKey(int fd) {
     int nread;
     char c, seq[3];
+    // 평소에는 시간이 초과돼도 첫 바이트가 들어올 때까지 다시 읽는다.
     while ((nread = read(fd,&c,1)) == 0);
     if (nread == -1) exit(1);
 
     while(1) {
         switch(c) {
-        case ESC:    /* escape sequence */
-            /* If this is just an ESC, we'll timeout here. */
+        case ESC:    /* 특수 키의 시작일 수 있다. */
+            // 뒤따르는 문자가 시간 안에 오지 않으면 Esc만 누른 것이다.
             if (read(fd,seq,1) == 0) return ESC;
             if (read(fd,seq+1,1) == 0) return ESC;
 
-            /* ESC [ sequences. */
+            // ESC [ 뒤의 문자로 방향키 등을 구별한다.
             if (seq[0] == '[') {
                 if (seq[1] >= '0' && seq[1] <= '9') {
-                    /* Extended escape, read additional byte. */
+                    // 숫자가 오면 끝의 물결표까지 읽어 Delete와 페이지
+                    // 이동 키를 판별한다.
                     if (read(fd,seq+2,1) == 0) return ESC;
                     if (seq[2] == '~') {
                         switch(seq[1]) {
@@ -287,7 +291,7 @@ int editorReadKey(int fd) {
                 }
             }
 
-            /* ESC O sequences. */
+            // 일부 터미널은 Home과 End를 ESC O로 시작하는 형태로 보낸다.
             else if (seq[0] == 'O') {
                 switch(seq[1]) {
                 case 'H': return HOME_KEY;
@@ -301,17 +305,17 @@ int editorReadKey(int fd) {
     }
 }
 
-/* Use the ESC [6n escape sequence to query the horizontal cursor position
- * and return it. On error -1 is returned, on success the position of the
- * cursor is stored at *rows and *cols and 0 is returned. */
+// 터미널에 현재 커서의 행과 열을 묻는다.
+// 응답을 해석하면 두 출력 인자에 좌표를 넣고
+// 0을 반환한다. 요청이나 해석에 실패하면 -1을 반환한다.
 int getCursorPosition(int ifd, int ofd, int *rows, int *cols) {
     char buf[32];
     unsigned int i = 0;
 
-    /* Report cursor location */
+    // ESC [ 6 n은 커서 위치를 보고하라는 요청이다.
     if (write(ofd, "\x1b[6n", 4) != 4) return -1;
 
-    /* Read the response: ESC [ rows ; cols R */
+    // ESC [ 행 번호, 세미콜론, 열 번호, R 순서로 오는 응답을 읽는다.
     while (i < sizeof(buf)-1) {
         if (read(ifd,buf+i,1) != 1) break;
         if (buf[i] == 'R') break;
@@ -319,36 +323,36 @@ int getCursorPosition(int ifd, int ofd, int *rows, int *cols) {
     }
     buf[i] = '\0';
 
-    /* Parse it. */
+    // 고정된 두 글자를 확인한 다음 행과 열을 십진수로 변환한다.
     if (buf[0] != ESC || buf[1] != '[') return -1;
     if (sscanf(buf+2,"%d;%d",rows,cols) != 2) return -1;
     return 0;
 }
 
-/* Try to get the number of columns in the current terminal. If the ioctl()
- * call fails the function will try to query the terminal itself.
- * Returns 0 on success, -1 on error. */
+// ioctl로 터미널 크기를 얻는다.
+// 사용할 수 없으면 커서를 오른쪽 아래까지 이동시킨 뒤
+// 실제 도달한 좌표로 크기를 구한다. 성공하면 0, 실패하면 -1을 반환한다.
 int getWindowSize(int ifd, int ofd, int *rows, int *cols) {
     struct winsize ws;
 
     if (ioctl(1, TIOCGWINSZ, &ws) == -1 || ws.ws_col == 0) {
-        /* ioctl() failed. Try to query the terminal itself. */
+        // 창 크기 정보가 없으므로 터미널에 직접 질의한다.
         int orig_row, orig_col, retval;
 
-        /* Get the initial position so we can restore it later. */
+        // 측정 후 커서를 되돌리기 위해 현재 위치를 기억한다.
         retval = getCursorPosition(ifd,ofd,&orig_row,&orig_col);
         if (retval == -1) goto failed;
 
-        /* Go to right/bottom margin and get position. */
+        // 충분히 큰 이동량을 보내 터미널 경계에서 멈추게 한다.
         if (write(ofd,"\x1b[999C\x1b[999B",12) != 12) goto failed;
         retval = getCursorPosition(ifd,ofd,rows,cols);
         if (retval == -1) goto failed;
 
-        /* Restore position. */
+        // 처음 기록한 행과 열로 되돌린다.
         char seq[32];
         snprintf(seq,32,"\x1b[%d;%dH",orig_row,orig_col);
         if (write(ofd,seq,strlen(seq)) == -1) {
-            /* Can't recover... */
+            // 측정은 끝났으므로 복원에 실패해도 크기는 반환한다.
         }
         return 0;
     } else {
@@ -361,15 +365,16 @@ failed:
     return -1;
 }
 
-/* ====================== Syntax highlight color scheme  ==================== */
+// 구문 분석과 색상 선택
 
+// 키워드의 일부와 독립된 단어를 구분하기 위해 공백,
+// 문장 부호, 줄 끝을 검사한다.
 int is_separator(int c) {
     return c == '\0' || isspace(c) || strchr(",.()+-/*=~%[];",c) != NULL;
 }
 
-/* Return true if the specified row last char is part of a multi line comment
- * that starts at this row or at one before, and does not end at the end
- * of the row but spawns to the next row. */
+// 마지막 바이트가 여러 줄 주석에 속하면서 줄 끝에 닫는 구분자가 없다면
+// 다음 줄도 주석으로 시작한다.
 int editorRowHasOpenComment(erow *row) {
     if (row->hl && row->rsize && row->hl[row->rsize-1] == HL_MLCOMMENT &&
         (row->rsize < 2 || (row->render[row->rsize-2] != '*' ||
@@ -377,13 +382,13 @@ int editorRowHasOpenComment(erow *row) {
     return 0;
 }
 
-/* Set every byte of row->hl (that corresponds to every character in the line)
- * to the right syntax highlight type (HL_* defines). */
+// render와 같은 길이의 hl 배열을 채운다.
+// p는 검사할 바이트를, i는 같은 위치의 강조 칸을 가리킨다.
 void editorUpdateSyntax(erow *row) {
     row->hl = realloc(row->hl,row->rsize);
     memset(row->hl,HL_NORMAL,row->rsize);
 
-    if (E.syntax == NULL) return; /* No syntax, everything is HL_NORMAL. */
+    if (E.syntax == NULL) return; /* 연결된 언어가 없으면 기본색을 유지한다. */
 
     int i, prev_sep, in_string, in_comment;
     char *p;
@@ -392,31 +397,32 @@ void editorUpdateSyntax(erow *row) {
     char *mcs = E.syntax->multiline_comment_start;
     char *mce = E.syntax->multiline_comment_end;
 
-    /* Point to the first non-space char. */
+    // 첫 단어 앞의 공백을 건너뛴다.
     p = row->render;
-    i = 0; /* Current char offset */
+    i = 0; /* 표시용 문자열 안의 바이트 위치 */
     while(*p && isspace(*p)) {
         p++;
         i++;
     }
-    prev_sep = 1; /* Tell the parser if 'i' points to start of word. */
-    in_string = 0; /* Are we inside "" or '' ? */
-    in_comment = 0; /* Are we inside multi-line comment? */
+    prev_sep = 1; /* 직전 문자가 구분자이면 새 단어를 시작할 수 있다. */
+    in_string = 0; /* 문자열 밖에서는 0, 안에서는 시작 따옴표를 보관한다. */
+    in_comment = 0; /* 여러 줄 주석 안에 있는가 */
 
-    /* If the previous line has an open comment, this line starts
-     * with an open comment state. */
+    // 이전 줄에서 닫히지 않은 주석은 이 줄에서도 이어진다.
     if (row->idx > 0 && editorRowHasOpenComment(&E.row[row->idx-1]))
         in_comment = 1;
 
     while(*p) {
-        /* Handle // comments. */
+        // 한 줄 주석의 시작 기호를 확인한다.
         if (prev_sep && *p == scs[0] && *(p+1) == scs[1]) {
-            /* From here to end is a comment */
+            // 나머지 부분을 주석으로 표시한다.
+            // 여기서 size는 원문 길이이고 i는 표시용 위치이므로
+            // 앞에 탭이 있으면 두 값의 기준이 달라진다.
             memset(row->hl+i,HL_COMMENT,row->size-i);
             return;
         }
 
-        /* Handle multi line comments. */
+        // 여러 줄 주석은 닫는 구분자를 만날 때까지 상태를 유지한다.
         if (in_comment) {
             row->hl[i] = HL_MLCOMMENT;
             if (*p == mce[0] && *(p+1) == mce[1]) {
@@ -439,9 +445,11 @@ void editorUpdateSyntax(erow *row) {
             continue;
         }
 
-        /* Handle "" and '' */
+        // 여는 따옴표와 같은 종류의 따옴표가 나와야 문자열이 끝난다.
         if (in_string) {
             row->hl[i] = HL_STRING;
+            // 역슬래시 다음 글자는 이스케이프된 문자이므로
+            // 따옴표여도 문자열을 닫지 않는다.
             if (*p == '\\') {
                 row->hl[i+1] = HL_STRING;
                 p += 2; i += 2;
@@ -461,7 +469,8 @@ void editorUpdateSyntax(erow *row) {
             }
         }
 
-        /* Handle non printable chars. */
+        // 출력할 수 없는 바이트에는 별도 표시를 붙여 화면
+        // 갱신 단계에서 대체 문자로 그린다.
         if (!isprint(*p)) {
             row->hl[i] = HL_NONPRINT;
             p++; i++;
@@ -469,7 +478,8 @@ void editorUpdateSyntax(erow *row) {
             continue;
         }
 
-        /* Handle numbers */
+        // 단어 시작의 숫자, 숫자 뒤에 이어진 숫자나
+        // 소수점을 같은 색으로 표시한다.
         if ((isdigit(*p) && (prev_sep || row->hl[i-1] == HL_NUMBER)) ||
             (*p == '.' && i >0 && row->hl[i-1] == HL_NUMBER)) {
             row->hl[i] = HL_NUMBER;
@@ -478,7 +488,8 @@ void editorUpdateSyntax(erow *row) {
             continue;
         }
 
-        /* Handle keywords and lib calls */
+        // 단어의 시작에서만 키워드를 찾는다.
+        // 끝의 세로줄은 색상 표시이므로 비교 길이에서 뺀다.
         if (prev_sep) {
             int j;
             for (j = 0; keywords[j]; j++) {
@@ -489,7 +500,8 @@ void editorUpdateSyntax(erow *row) {
                 if (!memcmp(p,keywords[j],klen) &&
                     is_separator(*(p+klen)))
                 {
-                    /* Keyword */
+                    // 뒤에도 구분자가 있어야 더 긴 식별자의 접두어를
+                    // 키워드로 잘못 칠하지 않는다.
                     memset(row->hl+i,kw2 ? HL_KEYWORD2 : HL_KEYWORD1,klen);
                     p += klen;
                     i += klen;
@@ -498,40 +510,39 @@ void editorUpdateSyntax(erow *row) {
             }
             if (keywords[j] != NULL) {
                 prev_sep = 0;
-                continue; /* We had a keyword match */
+                continue; /* 일치한 단어 전체를 이미 처리했다. */
             }
         }
 
-        /* Not special chars */
+        // 일반 문자는 다음 위치에서 새 단어가 시작될 수 있는지만 기록한다.
         prev_sep = is_separator(*p);
         p++; i++;
     }
 
-    /* Propagate syntax change to the next row if the open commen
-     * state changed. This may recursively affect all the following rows
-     * in the file. */
+    // 여러 줄 주석이 이어지는지가 바뀌면 다음 줄의 시작 상태도 달라진다.
+    // 변경이 더 이상 전파되지 않을 때까지 뒤쪽 줄을 재귀적으로 다시 검사한다.
     int oc = editorRowHasOpenComment(row);
     if (row->hl_oc != oc && row->idx+1 < E.numrows)
         editorUpdateSyntax(&E.row[row->idx+1]);
     row->hl_oc = oc;
 }
 
-/* Maps syntax highlight token types to terminal colors. */
+// 강조 종류를 터미널의 전경색 번호로 바꾼다.
 int editorSyntaxToColor(int hl) {
     switch(hl) {
     case HL_COMMENT:
-    case HL_MLCOMMENT: return 36;     /* cyan */
-    case HL_KEYWORD1: return 33;    /* yellow */
-    case HL_KEYWORD2: return 32;    /* green */
-    case HL_STRING: return 35;      /* magenta */
-    case HL_NUMBER: return 31;      /* red */
-    case HL_MATCH: return 34;      /* blu */
-    default: return 37;             /* white */
+    case HL_MLCOMMENT: return 36;     /* 청록색 */
+    case HL_KEYWORD1: return 33;    /* 노란색 */
+    case HL_KEYWORD2: return 32;    /* 녹색 */
+    case HL_STRING: return 35;      /* 자홍색 */
+    case HL_NUMBER: return 31;      /* 빨간색 */
+    case HL_MATCH: return 34;      /* 파란색 */
+    default: return 37;             /* 흰색 */
     }
 }
 
-/* Select the syntax highlight scheme depending on the filename,
- * setting it in the global state E.syntax. */
+// 파일 이름과 일치하는 첫 번째 규칙을 E.syntax에 연결한다.
+// 점으로 시작한 패턴은 끝 위치도 확인한다.
 void editorSelectSyntaxHighlight(char *filename) {
     for (unsigned int j = 0; j < HLDB_ENTRIES; j++) {
         struct editorSyntax *s = HLDB+j;
@@ -550,19 +561,21 @@ void editorSelectSyntaxHighlight(char *filename) {
     }
 }
 
-/* ======================= Editor rows implementation ======================= */
+// 줄 단위 편집과 파일 입출력
 
-/* Update the rendered version and the syntax highlight of a row. */
+// 원문을 편집한 뒤 표시용 문자열을 다시 만들고 그
+// 길이에 맞춰 강조 정보도 갱신한다.
 void editorUpdateRow(erow *row) {
     unsigned int tabs = 0, nonprint = 0;
     int j, idx;
 
-   /* Create a version of the row we can directly print on the screen,
-     * respecting tabs, substituting non printable characters with '?'. */
+   // 탭은 화면에서 여러 칸을 차지한다.
+   // 원문은 그대로 두고 render에만 공백을 채운다.
     free(row->render);
     for (j = 0; j < row->size; j++)
         if (row->chars[j] == TAB) tabs++;
 
+    // 크기 계산 중 작은 정수형의 범위를 넘지 않도록 넓은 형으로 먼저 계산한다.
     unsigned long long allocsize =
         (unsigned long long) row->size + tabs*8 + nonprint*9 + 1;
     if (allocsize > UINT32_MAX) {
@@ -583,12 +596,12 @@ void editorUpdateRow(erow *row) {
     row->rsize = idx;
     row->render[idx] = '\0';
 
-    /* Update the syntax highlighting attributes of the row. */
+    // 공백으로 펼친 뒤의 위치에 맞춰 색을 다시 배정한다.
     editorUpdateSyntax(row);
 }
 
-/* Insert a row at the specified position, shifting the other rows on the bottom
- * if required. */
+// at 위치에 줄을 삽입한다. 뒤쪽 구조체와 줄 번호를 한
+// 칸씩 밀고 새 문자열을 복사한다.
 void editorInsertRow(int at, char *s, size_t len) {
     if (at > E.numrows) return;
     E.row = realloc(E.row,sizeof(erow)*(E.numrows+1));
@@ -609,15 +622,14 @@ void editorInsertRow(int at, char *s, size_t len) {
     E.dirty++;
 }
 
-/* Free row's heap allocated stuff. */
+// 한 줄이 따로 할당한 원문, 표시 문자열, 강조 배열을 해제한다.
 void editorFreeRow(erow *row) {
     free(row->render);
     free(row->chars);
     free(row->hl);
 }
 
-/* Remove the row at the specified position, shifting the remainign on the
- * top. */
+// 지정한 줄의 메모리를 반환하고 뒤에 남은 줄들을 한 칸씩 앞으로 당긴다.
 void editorDelRow(int at) {
     erow *row;
 
@@ -630,20 +642,19 @@ void editorDelRow(int at) {
     E.dirty++;
 }
 
-/* Turn the editor rows into a single heap-allocated string.
- * Returns the pointer to the heap-allocated string and populate the
- * integer pointed by 'buflen' with the size of the string, escluding
- * the final nulterm. */
+// 모든 원문 줄을 하나의 버퍼로 이어 붙인다. 각 줄 끝에는 줄바꿈을 붙인다.
+// *buflen은 디스크에 기록할 바이트 수이며 버퍼 맨
+// 끝의 널 문자는 포함하지 않는다.
 char *editorRowsToString(int *buflen) {
     char *buf = NULL, *p;
     int totlen = 0;
     int j;
 
-    /* Compute count of bytes */
+    // 한 번에 할당할 수 있도록 전체 길이를 먼저 합산한다.
     for (j = 0; j < E.numrows; j++)
-        totlen += E.row[j].size+1; /* +1 is for "\n" at end of every row */
+        totlen += E.row[j].size+1; /* 줄바꿈 한 바이트 포함 */
     *buflen = totlen;
-    totlen++; /* Also make space for nulterm */
+    totlen++; /* 메모리에서만 쓸 널 문자 자리 */
 
     p = buf = malloc(totlen);
     for (j = 0; j < E.numrows; j++) {
@@ -656,21 +667,18 @@ char *editorRowsToString(int *buflen) {
     return buf;
 }
 
-/* Insert a character at the specified position in a row, moving the remaining
- * chars on the right if needed. */
+// 원문의 at 위치에 바이트 하나를 끼워 넣고 표시용 문자열을 다시 만든다.
 void editorRowInsertChar(erow *row, int at, int c) {
     if (at > row->size) {
-        /* Pad the string with spaces if the insert location is outside the
-         * current length by more than a single character. */
+        // 줄 끝보다 멀리 있는 위치에 삽입하면 그 사이를 공백으로 채운다.
         int padlen = at-row->size;
-        /* In the next line +2 means: new char and null term. */
+        // 새 문자와 맨 끝의 널 문자까지 두 칸을 더 확보한다.
         row->chars = realloc(row->chars,row->size+padlen+2);
         memset(row->chars+row->size,' ',padlen);
         row->chars[row->size+padlen+1] = '\0';
         row->size += padlen+1;
     } else {
-        /* If we are in the middle of the string just make space for 1 new
-         * char plus the (already existing) null term. */
+        // 줄 중간에서는 널 문자를 포함한 뒷부분을 한 칸 오른쪽으로 옮긴다.
         row->chars = realloc(row->chars,row->size+2);
         memmove(row->chars+at+1,row->chars+at,row->size-at+1);
         row->size++;
@@ -680,7 +688,7 @@ void editorRowInsertChar(erow *row, int at, int c) {
     E.dirty++;
 }
 
-/* Append the string 's' at the end of a row */
+// 줄 끝에 len바이트를 덧붙인다. 두 줄을 합칠 때도 이 함수를 쓴다.
 void editorRowAppendString(erow *row, char *s, size_t len) {
     row->chars = realloc(row->chars,row->size+len+1);
     memcpy(row->chars+row->size,s,len);
@@ -690,7 +698,7 @@ void editorRowAppendString(erow *row, char *s, size_t len) {
     E.dirty++;
 }
 
-/* Delete the character at offset 'at' from the specified row. */
+// 지정한 바이트 뒤의 내용을 널 문자까지 한 칸씩 앞으로 당긴다.
 void editorRowDelChar(erow *row, int at) {
     if (row->size <= at) return;
     memmove(row->chars+at,row->chars+at+1,row->size-at);
@@ -699,20 +707,20 @@ void editorRowDelChar(erow *row, int at) {
     E.dirty++;
 }
 
-/* Insert the specified char at the current prompt position. */
+// 화면 좌표에 스크롤 오프셋을 더해 실제로 편집할 파일 위치를 찾는다.
 void editorInsertChar(int c) {
     int filerow = E.rowoff+E.cy;
     int filecol = E.coloff+E.cx;
     erow *row = (filerow >= E.numrows) ? NULL : &E.row[filerow];
 
-    /* If the row where the cursor is currently located does not exist in our
-     * logical representaion of the file, add enough empty rows as needed. */
+    // 파일 끝 아래에 커서가 있다면 해당 위치까지 빈 줄부터 만든다.
     if (!row) {
         while(E.numrows <= filerow)
             editorInsertRow(E.numrows,"",0);
     }
     row = &E.row[filerow];
     editorRowInsertChar(row,filecol,c);
+    // 화면 오른쪽 끝에서는 커서를 그대로 두고 보이는 범위를 옮긴다.
     if (E.cx == E.screencols-1)
         E.coloff++;
     else
@@ -720,8 +728,8 @@ void editorInsertChar(int c) {
     E.dirty++;
 }
 
-/* Inserting a newline is slightly complex as we have to handle inserting a
- * newline in the middle of a line, splitting the line as needed. */
+// Enter를 누르면 줄 맨 앞에서는 빈 줄을 만들고,
+// 그 밖에서는 커서 기준으로 줄을 나눈다.
 void editorInsertNewline(void) {
     int filerow = E.rowoff+E.cy;
     int filecol = E.coloff+E.cx;
@@ -734,20 +742,21 @@ void editorInsertNewline(void) {
         }
         return;
     }
-    /* If the cursor is over the current line size, we want to conceptually
-     * think it's just over the last character. */
+    // 줄 끝을 지난 위치는 마지막 바이트 바로 다음으로 맞춘다.
     if (filecol >= row->size) filecol = row->size;
     if (filecol == 0) {
         editorInsertRow(filerow,"",0);
     } else {
-        /* We are in the middle of a line. Split it between two rows. */
+        // 커서 오른쪽 내용을 다음 줄로 복사하고 현재 줄은 커서 앞에서 끊는다.
         editorInsertRow(filerow+1,row->chars+filecol,row->size-filecol);
+        // 줄을 추가할 때 realloc이 배열을 옮겼을 수 있어 주소를 다시 구한다.
         row = &E.row[filerow];
         row->chars[filecol] = '\0';
         row->size = filecol;
         editorUpdateRow(row);
     }
 fixcursor:
+    // 다음 줄을 화면에 표시하고 수평 위치를 줄 시작으로 되돌린다.
     if (E.cy == E.screenrows-1) {
         E.rowoff++;
     } else {
@@ -757,7 +766,7 @@ fixcursor:
     E.coloff = 0;
 }
 
-/* Delete the char at the current prompt position. */
+// 백스페이스처럼 커서 바로 앞의 바이트를 지운다. 파일 맨 앞에서는 할 일이 없다.
 void editorDelChar(void) {
     int filerow = E.rowoff+E.cy;
     int filecol = E.coloff+E.cx;
@@ -765,8 +774,8 @@ void editorDelChar(void) {
 
     if (!row || (filecol == 0 && filerow == 0)) return;
     if (filecol == 0) {
-        /* Handle the case of column 0, we need to move the current line
-         * on the right of the previous one. */
+        // 줄 시작에서 지우는 것은 앞 줄의 줄바꿈을 지우는 것과 같다.
+        // 현재 줄을 앞 줄에 붙이고 커서를 두 부분의 경계에 놓는다.
         filecol = E.row[filerow-1].size;
         editorRowAppendString(&E.row[filerow-1],row->chars,row->size);
         editorDelRow(filerow);
@@ -792,8 +801,8 @@ void editorDelChar(void) {
     E.dirty++;
 }
 
-/* Load the specified program in the editor memory and returns 0 on success
- * or 1 on error. */
+// 파일을 줄 단위로 읽는다. 파일이 아직 없으면 이름만 남겨 두고 1을 반환한다.
+// 기존 파일을 다 읽으면 0을 반환하며 그 밖의 열기 오류는 프로그램을 종료시킨다.
 int editorOpen(char *filename) {
     FILE *fp;
 
@@ -822,19 +831,21 @@ int editorOpen(char *filename) {
     }
     free(line);
     fclose(fp);
+    // 읽어 들이면서 줄 삽입 함수가 올린 변경 표시를 초기화한다.
     E.dirty = 0;
     return 0;
 }
 
-/* Save the current file on disk. Return 0 on success, 1 on error. */
+// 편집한 내용을 파일에 저장한다.
+// 모든 바이트가 기록돼야 변경 표시를 지우고 0을 반환한다.
 int editorSave(void) {
     int len;
     char *buf = editorRowsToString(&len);
     int fd = open(E.filename,O_RDWR|O_CREAT,0644);
     if (fd == -1) goto writeerr;
 
-    /* Use truncate + a single write(2) call in order to make saving
-     * a bit safer, under the limits of what we can do in a small editor. */
+    // 파일을 새 길이에 맞춘 뒤 한 번에 쓴다.
+    // 쓰기가 실패해도 이미 길이가 바뀌었을 수 있다.
     if (ftruncate(fd,len) == -1) goto writeerr;
     if (write(fd,buf,len) != len) goto writeerr;
 
@@ -851,12 +862,11 @@ writeerr:
     return 1;
 }
 
-/* ============================= Terminal update ============================ */
+// 화면 갱신과 상태 표시
 
-/* We define a very simple "append buffer" structure, that is an heap
- * allocated string where we can append to. This is useful in order to
- * write all the escape sequences in a buffer and flush them to the standard
- * output in a single call, to avoid flickering effects. */
+// 텍스트와 VT100 제어 문자를 가변 길이 버퍼에 차례로 모은다.
+// 한 화면을 완성한 뒤 한 번에 출력하면 중간 과정이
+// 보이면서 생기는 깜박임을 줄일 수 있다.
 struct abuf {
     char *b;
     int len;
@@ -864,6 +874,8 @@ struct abuf {
 
 #define ABUF_INIT {NULL,0}
 
+// 버퍼 끝에 len바이트를 붙인다. 널 문자 대신 길이를 따로 관리하므로
+// 임의의 바이트를 보낼 수 있다.
 void abAppend(struct abuf *ab, const char *s, int len) {
     char *new = realloc(ab->b,ab->len+len);
 
@@ -873,23 +885,27 @@ void abAppend(struct abuf *ab, const char *s, int len) {
     ab->len += len;
 }
 
+// 한 화면을 출력하고 나면 다음 화면에서 새 버퍼를 만들므로
+// 기존 저장 공간을 반환한다.
 void abFree(struct abuf *ab) {
     free(ab->b);
 }
 
-/* This function writes the whole screen using VT100 escape characters
- * starting from the logical state of the editor in the global state 'E'. */
+// 현재 편집 상태 E를 읽어 본문, 상태 표시줄,
+// 메시지와 커서 위치를 순서대로 구성한다.
 void editorRefreshScreen(void) {
     int y;
     erow *r;
     char buf[32];
     struct abuf ab = ABUF_INIT;
 
-    abAppend(&ab,"\x1b[?25l",6); /* Hide cursor. */
-    abAppend(&ab,"\x1b[H",3); /* Go home. */
+    abAppend(&ab,"\x1b[?25l",6); /* 다시 그리는 동안 커서를 숨긴다. */
+    abAppend(&ab,"\x1b[H",3); /* 왼쪽 위에서 시작한다. */
     for (y = 0; y < E.screenrows; y++) {
         int filerow = E.rowoff+y;
 
+        // 파일의 마지막 줄 아래에는 물결표를 그린다.
+        // 빈 파일에는 시작 안내도 표시한다.
         if (filerow >= E.numrows) {
             if (E.numrows == 0 && y == E.screenrows/3) {
                 char welcome[80];
@@ -910,6 +926,7 @@ void editorRefreshScreen(void) {
 
         r = &E.row[filerow];
 
+        // 가로로 스크롤한 만큼 건너뛰고 화면 너비만큼만 표시한다.
         int len = r->rsize - E.coloff;
         int current_color = -1;
         if (len > 0) {
@@ -918,6 +935,8 @@ void editorRefreshScreen(void) {
             unsigned char *hl = r->hl+E.coloff;
             int j;
             for (j = 0; j < len; j++) {
+                // 제어 문자를 터미널 명령으로 보내지 않고
+                // 반전한 기호로 보여 준다.
                 if (hl[j] == HL_NONPRINT) {
                     char sym;
                     abAppend(&ab,"\x1b[7m",4);
@@ -935,6 +954,7 @@ void editorRefreshScreen(void) {
                     abAppend(&ab,c+j,1);
                 } else {
                     int color = editorSyntaxToColor(hl[j]);
+                    // 이전 바이트와 색이 다를 때만 색상 변경 명령을 추가한다.
                     if (color != current_color) {
                         char buf[16];
                         int clen = snprintf(buf,sizeof(buf),"\x1b[%dm",color);
@@ -950,7 +970,8 @@ void editorRefreshScreen(void) {
         abAppend(&ab,"\r\n",2);
     }
 
-    /* Create a two rows status. First row: */
+    // 아래 두 줄 중 첫 줄에는 왼쪽에 파일 정보, 오른쪽에 현재
+    // 줄 번호와 전체 줄 수를 표시한다.
     abAppend(&ab,"\x1b[0K",4);
     abAppend(&ab,"\x1b[7m",4);
     char status[80], rstatus[80];
@@ -971,15 +992,14 @@ void editorRefreshScreen(void) {
     }
     abAppend(&ab,"\x1b[0m\r\n",6);
 
-    /* Second row depends on E.statusmsg and the status message update time. */
+    // 두 번째 줄은 메시지 영역이다. 설정한 뒤 5초가 지나면 다시 그릴 때 숨긴다.
     abAppend(&ab,"\x1b[0K",4);
     int msglen = strlen(E.statusmsg);
     if (msglen && time(NULL)-E.statusmsg_time < 5)
         abAppend(&ab,E.statusmsg,msglen <= E.screencols ? msglen : E.screencols);
 
-    /* Put cursor at its current position. Note that the horizontal position
-     * at which the cursor is displayed may be different compared to 'E.cx'
-     * because of TABs. */
+    // 터미널 좌표는 1부터 시작한다. 커서 앞의 탭을 공백으로 펼치면 원문 위치와
+    // 화면 열이 달라지므로 실제로 차지하는 칸 수를 다시 센다.
     int j;
     int cx = 1;
     int filerow = E.rowoff+E.cy;
@@ -992,13 +1012,13 @@ void editorRefreshScreen(void) {
     }
     snprintf(buf,sizeof(buf),"\x1b[%d;%dH",E.cy+1,cx);
     abAppend(&ab,buf,strlen(buf));
-    abAppend(&ab,"\x1b[?25h",6); /* Show cursor. */
+    abAppend(&ab,"\x1b[?25h",6); /* 새 위치에서 커서를 다시 표시한다. */
     write(STDOUT_FILENO,ab.b,ab.len);
     abFree(&ab);
 }
 
-/* Set an editor status message for the second line of the status, at the
- * end of the screen. */
+// 상태 메시지를 지정한 형식으로 만들고 화면에서 지울 시점을
+// 계산할 수 있도록 시각도 기록한다.
 void editorSetStatusMessage(const char *fmt, ...) {
     va_list ap;
     va_start(ap,fmt);
@@ -1007,18 +1027,22 @@ void editorSetStatusMessage(const char *fmt, ...) {
     E.statusmsg_time = time(NULL);
 }
 
-/* =============================== Find mode ================================ */
+// 입력할 때마다 결과를 갱신하는 검색 모드
 
 #define KILO_QUERY_LEN 256
 
+// 검색어가 바뀌면 처음부터 찾는다. 방향키는 다음 또는 이전 줄을 찾고,
+// Enter는 현재 위치를 확정하며 Esc는 검색을 시작한 위치로 돌아간다.
 void editorFind(int fd) {
     char query[KILO_QUERY_LEN+1] = {0};
     int qlen = 0;
-    int last_match = -1; /* Last line where a match was found. -1 for none. */
-    int find_next = 0; /* if 1 search next, if -1 search prev. */
-    int saved_hl_line = -1;  /* No saved HL */
+    int last_match = -1; /* 직전에 찾은 줄. -1이면 처음부터 찾는다. */
+    int find_next = 0; /* 1은 아래쪽, -1은 위쪽으로 검색 */
+    int saved_hl_line = -1;  /* 원래 강조 정보를 보관한 줄이 없으면 -1 */
     char *saved_hl = NULL;
 
+// 일치한 부분의 색만 잠시 바꾼다.
+// 결과가 바뀌거나 검색이 끝나면 원래 강조 정보를 복구한다.
 #define FIND_RESTORE_HL do { \
     if (saved_hl) { \
         memcpy(E.row[saved_hl_line].hl,saved_hl, E.row[saved_hl_line].rsize); \
@@ -1027,7 +1051,8 @@ void editorFind(int fd) {
     } \
 } while (0)
 
-    /* Save the cursor position in order to restore it later. */
+    // 취소했을 때 같은 화면으로 돌아가려면
+    // 커서와 스크롤 위치를 모두 기억해야 한다.
     int saved_cx = E.cx, saved_cy = E.cy;
     int saved_coloff = E.coloff, saved_rowoff = E.rowoff;
 
@@ -1060,17 +1085,20 @@ void editorFind(int fd) {
             }
         }
 
-        /* Search occurrence. */
+        // 검색어가 바뀌어 이전 결과가 무효가 됐다면 정방향 검색을 시작한다.
         if (last_match == -1) find_next = 1;
         if (find_next) {
             char *match = NULL;
             int match_offset = 0;
             int i, current = last_match;
 
+            // 파일 끝에서는 처음으로 돌아간다. 한 바퀴만 돌도록
+            // 줄 수를 상한으로 둔다.
             for (i = 0; i < E.numrows; i++) {
                 current += find_next;
                 if (current == -1) current = E.numrows-1;
                 else if (current == E.numrows) current = 0;
+                // 각 줄의 표시용 문자열에서 첫 번째 일치 위치를 찾는다.
                 match = strstr(E.row[current].render,query);
                 if (match) {
                     match_offset = match-E.row[current].render;
@@ -1079,7 +1107,7 @@ void editorFind(int fd) {
             }
             find_next = 0;
 
-            /* Highlight */
+            // 이전 결과의 임시 강조를 지운 뒤 새 결과에만 검색 색을 입힌다.
             FIND_RESTORE_HL;
 
             if (match) {
@@ -1095,7 +1123,7 @@ void editorFind(int fd) {
                 E.cx = match_offset;
                 E.rowoff = current;
                 E.coloff = 0;
-                /* Scroll horizontally as needed. */
+                // 일치한 부분이 오른쪽 화면 밖에 있으면 가로로 스크롤한다.
                 if (E.cx > E.screencols) {
                     int diff = E.cx - E.screencols;
                     E.cx -= diff;
@@ -1106,9 +1134,10 @@ void editorFind(int fd) {
     }
 }
 
-/* ========================= Editor events handling  ======================== */
+// 커서 이동과 편집 명령 처리
 
-/* Handle cursor position change because arrow keys were pressed. */
+// 커서가 화면 가장자리에 닿으면 스크롤 위치를 바꾼다.
+// 줄 경계에서는 이웃 줄로 넘어간다.
 void editorMoveCursor(int key) {
     int filerow = E.rowoff+E.cy;
     int filecol = E.coloff+E.cx;
@@ -1121,6 +1150,7 @@ void editorMoveCursor(int key) {
             if (E.coloff) {
                 E.coloff--;
             } else {
+                // 가로로 더 돌아갈 곳이 없다면 앞 줄의 끝으로 이동한다.
                 if (filerow > 0) {
                     E.cy--;
                     E.cx = E.row[filerow-1].size;
@@ -1142,6 +1172,7 @@ void editorMoveCursor(int key) {
                 E.cx += 1;
             }
         } else if (row && filecol == row->size) {
+            // 줄 끝에서 오른쪽을 누르면 다음 줄의 첫 열로 이동한다.
             E.cx = 0;
             E.coloff = 0;
             if (E.cy == E.screenrows-1) {
@@ -1168,7 +1199,7 @@ void editorMoveCursor(int key) {
         }
         break;
     }
-    /* Fix cx if the current line has not enough chars. */
+    // 세로 이동으로 더 짧은 줄에 도착했다면 가로 위치를 새 줄의 끝에 맞춘다.
     filerow = E.rowoff+E.cy;
     filecol = E.coloff+E.cx;
     row = (filerow >= E.numrows) ? NULL : &E.row[filerow];
@@ -1182,12 +1213,12 @@ void editorMoveCursor(int key) {
     }
 }
 
-/* Process events arriving from the standard input, which is, the user
- * is typing stuff on the terminal. */
+// 일반 편집 모드에서 키 입력 하나를 받으면 해당 명령을 실행한다.
+// 따로 처리하지 않는 키는 입력 문자로 간주한다.
 #define KILO_QUIT_TIMES 3
 void editorProcessKeypress(int fd) {
-    /* When the file is modified, requires Ctrl-q to be pressed N times
-     * before actually quitting. */
+    // 저장하지 않은 변경이 있으면 Ctrl-Q를 누를 때마다 남은 경고 횟수를 줄인다.
+    // 카운터가 0이 된 다음 Ctrl-Q를 한 번 더 눌러야 종료한다.
     static int quit_times = KILO_QUIT_TIMES;
 
     int c = editorReadKey(fd);
@@ -1196,11 +1227,10 @@ void editorProcessKeypress(int fd) {
         editorInsertNewline();
         break;
     case CTRL_C:        /* Ctrl-c */
-        /* We ignore ctrl-c, it can't be so simple to lose the changes
-         * to the edited file. */
+        // 실수로 변경 내용을 잃지 않도록 Ctrl-C는 무시한다.
         break;
     case CTRL_Q:        /* Ctrl-q */
-        /* Quit if the file was already saved. */
+        // 저장한 상태라면 확인 없이 종료한다.
         if (E.dirty && quit_times) {
             editorSetStatusMessage("WARNING!!! File has unsaved changes. "
                 "Press Ctrl-Q %d more times to quit.", quit_times);
@@ -1222,6 +1252,8 @@ void editorProcessKeypress(int fd) {
         break;
     case PAGE_UP:
     case PAGE_DOWN:
+        // 먼저 위나 아래 가장자리로 이동한 뒤 한 화면의 줄
+        // 수만큼 방향키 동작을 반복한다.
         if (c == PAGE_UP && E.cy != 0)
             E.cy = 0;
         else if (c == PAGE_DOWN && E.cy != E.screenrows-1)
@@ -1240,33 +1272,37 @@ void editorProcessKeypress(int fd) {
     case ARROW_RIGHT:
         editorMoveCursor(c);
         break;
-    case CTRL_L: /* ctrl+l, clear screen */
-        /* Just refresht the line as side effect. */
+    case CTRL_L: /* 화면 다시 그리기 */
+        // 다음 반복에서 화면을 다시 그리므로 여기서는 상태를 바꾸지 않는다.
         break;
     case ESC:
-        /* Nothing to do for ESC in this mode. */
+        // 일반 편집 모드에서는 Esc만 눌러도 아무 동작을 하지 않는다.
         break;
     default:
         editorInsertChar(c);
         break;
     }
 
-    quit_times = KILO_QUIT_TIMES; /* Reset it to the original value. */
+    quit_times = KILO_QUIT_TIMES; /* 다른 키를 처리했으므로 종료 경고 횟수를 복원한다. */
 }
 
+// 저장 이후 변경이 한 번이라도 있었는지 검사할 수 있도록
+// 변경 카운터를 반환한다.
 int editorFileWasModified(void) {
     return E.dirty;
 }
 
+// 현재 터미널 크기에서 본문을 표시할 수 있는 영역을 계산한다.
 void updateWindowSize(void) {
     if (getWindowSize(STDIN_FILENO,STDOUT_FILENO,
                       &E.screenrows,&E.screencols) == -1) {
         perror("Unable to query the screen for size (columns / rows)");
         exit(1);
     }
-    E.screenrows -= 2; /* Get room for status bar. */
+    E.screenrows -= 2; /* 상태와 안내 메시지에 두 줄을 남긴다. */
 }
 
+// 창 크기 변경 신호를 받으면 표시 영역과 커서 위치를 조정하고 즉시 다시 그린다.
 void handleSigWinCh(int unused __attribute__((unused))) {
     updateWindowSize();
     if (E.cy > E.screenrows) E.cy = E.screenrows - 1;
@@ -1274,6 +1310,8 @@ void handleSigWinCh(int unused __attribute__((unused))) {
     editorRefreshScreen();
 }
 
+// 빈 문서의 초기 위치와 상태를 설정하고
+// 창 크기 변경 신호에 처리 함수를 연결한다.
 void initEditor(void) {
     E.cx = 0;
     E.cy = 0;
@@ -1288,6 +1326,7 @@ void initEditor(void) {
     signal(SIGWINCH, handleSigWinCh);
 }
 
+// 파일을 읽을 때부터 각 줄에 색을 입힐 수 있도록 언어 규칙을 먼저 선택한다.
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr,"Usage: kilo <filename>\n");
@@ -1300,6 +1339,8 @@ int main(int argc, char **argv) {
     enableRawMode(STDIN_FILENO);
     editorSetStatusMessage(
         "HELP: Ctrl-S = save | Ctrl-Q = quit | Ctrl-F = find");
+    // 화면은 현재 상태를 보여 주고, 이어서 처리하는 키
+    // 하나가 다음 화면의 상태를 결정한다.
     while(1) {
         editorRefreshScreen();
         editorProcessKeypress(STDIN_FILENO);
