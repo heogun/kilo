@@ -39,9 +39,15 @@
 
 #define KILO_VERSION "0.0.1"
 
-#ifdef __linux__
-#define _POSIX_C_SOURCE 200809L
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
 #endif
+
+#include <limits.h>
+#include <locale.h>
+#include <langinfo.h>
+#include <strings.h>
+#include <wchar.h>
 
 #include <termios.h>
 #include <stdlib.h>
@@ -62,7 +68,6 @@
 // 표시할 바이트마다 강조 종류 하나를 기록한다.
 // 실제 색상은 editorSyntaxToColor에서 정한다.
 #define HL_NORMAL 0
-#define HL_NONPRINT 1
 #define HL_COMMENT 2   /* 한 줄 주석 */
 #define HL_MLCOMMENT 3 /* 여러 줄 주석 */
 #define HL_KEYWORD1 4
@@ -75,10 +80,13 @@
 enum syntax { SYNTAX_NONE, SYNTAX_C, SYNTAX_RISCV, SYNTAX_MAKE,
               SYNTAX_SHELL, SYNTAX_MARKDOWN };
 
-// 편집 중인 한 줄이다. 저장할 때는 chars를, 화면을 그리거나
-// 검색할 때는 render를 쓴다.
+// 기존 줄의 줄바꿈 방식은 그대로 저장하고 새 줄에는 파일의 첫 방식을 쓴다.
+enum lineEnding { LF, CRLF, NO_EOL };
+
+// 편집과 검색, 저장은 원문을 사용하고 화면에 그릴 때는 탭을 펼친다.
 typedef struct erow {
     int idx;            /* 파일 안의 줄 번호(0부터 시작) */
+    enum lineEnding ending;
     int size;           /* 널 문자를 제외한 원문의 바이트 수 */
     int rsize;          /* 탭을 펼친 뒤의 바이트 수 */
     char *chars;        /* 탭을 보존한 원문 */
@@ -91,12 +99,14 @@ typedef struct hlcolor {
     int r,g,b;
 } hlcolor;
 
-// 파일 좌표는 화면 안의 커서 위치에 스크롤한 양을 더해 구한다.
-// 예를 들어 첫 표시 줄이 rowoff라면 커서가 있는 줄은 rowoff + cy다.
+#define KILO_QUERY_LEN 256
+
+// 파일 위치와 보이는 영역을 따로 관리한다. 스크롤해도 원문 위치는 그대로다.
 struct editorConfig {
-    int cx,cy;  /* 화면 기준 커서 위치 */
-    int rowoff;     /* 화면 첫 줄에 해당하는 파일의 줄 번호 */
-    int coloff;     /* 왼쪽으로 숨긴 열 수 */
+    int cx,cy;      /* 현재 줄의 원문 바이트 위치와 파일의 줄 번호 */
+    int goalcol;    /* 세로 이동을 시작한 화면 열. -1이면 새로 계산한다. */
+    int rowoff;     /* 화면 맨 위의 파일 줄 번호 */
+    int coloff;     /* 왼쪽으로 숨긴 터미널 칸 수 */
     int screenrows; /* 상태 표시 영역을 제외한 줄 수 */
     int screencols; /* 한 줄에 표시할 수 있는 열 수 */
     int numrows;    /* 파일 전체의 줄 수 */
@@ -104,7 +114,9 @@ struct editorConfig {
     erow *row;      /* 파일의 모든 줄을 담은 동적 배열 */
     int dirty;      /* 0이 아니면 저장하지 않은 변경이 있음 */
     char *filename; /* 편집 중인 파일의 경로 */
-    char statusmsg[80];
+    enum lineEnding ending;
+    int bom;        /* 파일 맨 앞의 UTF-8 서명은 편집 영역에서 제외한다. */
+    char statusmsg[KILO_QUERY_LEN+80];
     time_t statusmsg_time;
     enum syntax syntax; /* 파일 이름이나 첫 줄로 고른 강조 규칙 */
 };
@@ -129,7 +141,7 @@ enum KEY_ACTION{
         BACKSPACE =  127,   /* Backspace */
         // 아래 값은 editorReadKey가 이스케이프 시퀀스를
         // 해석해 돌려주는 내부 번호다.
-        ARROW_LEFT = 1000,
+        ARROW_LEFT = 0x110000,
         ARROW_RIGHT,
         ARROW_UP,
         ARROW_DOWN,
@@ -195,6 +207,102 @@ static int shellShebang(const char *line) {
     return 0;
 }
 
+// UTF-8 처리
+
+// 현재 환경에서 UTF-8을 쓸 수 없으면 설치된 UTF-8 로캘을 찾는다.
+// 범주를 LC_CTYPE으로 한정해 숫자나 날짜의 표시 형식은 바꾸지 않는다.
+static int useUtf8(void) {
+    const char *locales[] = {"", "C.UTF-8", "en_US.UTF-8", "UTF-8", NULL};
+    for (int i = 0; locales[i]; i++) {
+        if (!setlocale(LC_CTYPE,locales[i])) continue;
+        const char *codeset = nl_langinfo(CODESET);
+        if (!strcasecmp(codeset,"UTF-8") || !strcasecmp(codeset,"UTF8")) return 1;
+    }
+    return 0;
+}
+
+// 바이트 수와 터미널 열 수를 구별한다. '한'은 3바이트이지만 두 칸이다.
+typedef struct {
+    int bytes, cells;
+    int invalid;
+} Glyph;
+
+// 잘못된 UTF-8은 원문에 남겨 두고 화면에서만 한 바이트씩 대체한다.
+// mbrtowc의 입력 길이를 제한해 잘린 문자열 끝도 안전하게 읽는다.
+static Glyph runeAt(const char *s, int len) {
+    unsigned char c = s[0];
+    if (c < 128) return (Glyph){1,1,c < 32 || c == 127};
+    mbstate_t state = {0};
+    wchar_t wc;
+    size_t n = mbrtowc(&wc,s,len,&state);
+    if (n > 4 || wc > 0x10ffff) return (Glyph){1,1,1};
+    int w = wcwidth(wc);
+    return (Glyph){(int)n,w < 0 ? 1 : w,w < 0};
+}
+
+// 뒤따르는 폭 0인 결합 문자도 앞 글자와 함께 이동하고 삭제한다.
+// 탭의 폭은 현재 화면 열에서 다음 8칸 경계까지다.
+static Glyph glyphAt(const char *s, int len, int col) {
+    if (*s == TAB) return (Glyph){1,8-col%8,0};
+    Glyph g = runeAt(s,len);
+    if (g.invalid) return g;
+    while (g.bytes < len && (unsigned char)s[g.bytes] >= 128) {
+        Glyph next = runeAt(s+g.bytes,len-g.bytes);
+        if (next.cells != 0) break;
+        g.bytes += next.bytes;
+    }
+    return g;
+}
+
+// 줄 시작부터 같은 규칙으로 세어 잘못된 바이트가 섞여도 경계를 맞춘다.
+static int previousGlyph(const char *s, int pos) {
+    int prev = 0;
+    for (int i = 0; i < pos;) {
+        prev = i;
+        i += glyphAt(s+i,pos-i,0).bytes;
+    }
+    return prev;
+}
+
+// 원문 위치를 화면 열과 표시용 문자열의 바이트 위치로 바꾼다.
+// 탭을 펼치면 render에서 검색 색을 칠할 위치도 그만큼 뒤로 밀린다.
+static int columnAt(const erow *row, int pos, int *renderPos) {
+    int col = 0, rendered = 0;
+    for (int i = 0; row && i < pos;) {
+        Glyph g = glyphAt(row->chars+i,pos-i,col);
+        rendered += row->chars[i]==TAB ? g.cells : g.bytes;
+        col += g.cells;
+        i += g.bytes;
+    }
+    if (renderPos) *renderPos = rendered;
+    return col;
+}
+
+// 목표 열이 한글이나 탭의 중간이면 그 글자의 시작 위치를 택한다.
+static int byteAtColumn(const erow *row, int goal) {
+    int pos = 0, col = 0;
+    while (row && pos < row->size) {
+        Glyph g = glyphAt(row->chars+pos,row->size-pos,col);
+        if (col+g.cells > goal) break;
+        pos += g.bytes;
+        col += g.cells;
+    }
+    return pos;
+}
+
+static erow *currentRow(void) {
+    return E.cy < E.numrows ? &E.row[E.cy] : NULL;
+}
+
+// 일반 키는 유니코드 값으로 전달한다. 편집과 검색 모두 한 글자를
+// 완성한 뒤 UTF-8 바이트 전체를 한 번에 버퍼에 넣는다.
+static int keyBytes(int key, char *buf) {
+    if (key <= 0 || key > 0x10ffff || (key != TAB && wcwidth(key) < 0)) return 0;
+    mbstate_t state = {0};
+    size_t n = wcrtomb(buf,(wchar_t)key,&state);
+    return n <= 4 ? (int)n : 0;
+}
+
 // 터미널 설정과 키 입력
 
 static struct termios orig_termios; /* 종료할 때 복원할 원래 설정 */
@@ -250,58 +358,82 @@ fatal:
     return -1;
 }
 
-// 일반 키는 입력값을 그대로 돌려준다. Esc로 시작하면 뒤따르는 바이트를 읽어
-// 방향키나 페이지 이동 키를 나타내는 내부 번호로 바꾼다.
-int editorReadKey(int fd) {
-    int nread;
-    char c, seq[3];
-    // 평소에는 시간이 초과돼도 첫 바이트가 들어올 때까지 다시 읽는다.
-    while ((nread = read(fd,&c,1)) == 0);
-    if (nread == -1) exit(1);
+// 창 크기 변경 신호가 입력 도중 도착해도 UTF-8 조립 상태를 유지한다.
+// 화면 갱신은 신호 처리기가 아닌 입력 루프에서 수행한다.
+static volatile sig_atomic_t resized;
+void updateWindowSize(void);
+void editorRefreshScreen(void);
 
-    while(1) {
-        switch(c) {
-        case ESC:    /* 특수 키의 시작일 수 있다. */
-            // 뒤따르는 문자가 시간 안에 오지 않으면 Esc만 누른 것이다.
-            if (read(fd,seq,1) == 0) return ESC;
-            if (read(fd,seq+1,1) == 0) return ESC;
-
-            // ESC [ 뒤의 문자로 방향키 등을 구별한다.
-            if (seq[0] == '[') {
-                if (seq[1] >= '0' && seq[1] <= '9') {
-                    // 숫자가 오면 끝의 물결표까지 읽어 Delete와 페이지
-                    // 이동 키를 판별한다.
-                    if (read(fd,seq+2,1) == 0) return ESC;
-                    if (seq[2] == '~') {
-                        switch(seq[1]) {
-                        case '3': return DEL_KEY;
-                        case '5': return PAGE_UP;
-                        case '6': return PAGE_DOWN;
-                        }
-                    }
-                } else {
-                    switch(seq[1]) {
-                    case 'A': return ARROW_UP;
-                    case 'B': return ARROW_DOWN;
-                    case 'C': return ARROW_RIGHT;
-                    case 'D': return ARROW_LEFT;
-                    case 'H': return HOME_KEY;
-                    case 'F': return END_KEY;
-                    }
-                }
-            }
-
-            // 일부 터미널은 Home과 End를 ESC O로 시작하는 형태로 보낸다.
-            else if (seq[0] == 'O') {
-                switch(seq[1]) {
-                case 'H': return HOME_KEY;
-                case 'F': return END_KEY;
-                }
-            }
-            break;
-        default:
-            return c;
+static int readByte(int fd, int wait) {
+    for (;;) {
+        if (resized) {
+            resized = 0;
+            updateWindowSize();
+            editorRefreshScreen();
         }
+        unsigned char c;
+        ssize_t n = read(fd,&c,1);
+        if (n == 1) return c;
+        if (n < 0 && errno != EINTR) exit(1);
+        if (!n && !wait) return -1;
+    }
+}
+
+// Esc 뒤에 오는 터미널 제어 시퀀스는 유니코드 범위 밖의 키 번호로 바꾼다.
+static int escapeKey(int fd, int *pending) {
+    int prefix = readByte(fd,0);
+    if (prefix!='[' && prefix!='O') {
+        // Esc 직후에 입력한 한글의 첫 바이트를 다음 키에 돌려준다.
+        *pending = prefix;
+        return ESC;
+    }
+    int key = readByte(fd,0);
+    if (key >= '0' && key <= '9') {
+        if (readByte(fd,0) != '~') return ESC;
+        switch (key) {
+        case '1': case '7': return HOME_KEY;
+        case '3': return DEL_KEY;
+        case '4': case '8': return END_KEY;
+        case '5': return PAGE_UP;
+        case '6': return PAGE_DOWN;
+        }
+    }
+    switch (key) {
+    case 'A': return ARROW_UP;
+    case 'B': return ARROW_DOWN;
+    case 'C': return ARROW_RIGHT;
+    case 'D': return ARROW_LEFT;
+    case 'H': return HOME_KEY;
+    case 'F': return END_KEY;
+    default: return ESC;
+    }
+}
+
+// 입력기가 확정한 한 글자를 끝까지 기다린다. 전송이 여러 번으로 나뉘어도
+// 중간 바이트만으로 화면을 갱신하거나 검색을 시작하지 않는다.
+int editorReadKey(int fd) {
+    static int pending = -1;
+    int c = pending < 0 ? readByte(fd,1) : pending;
+    pending = -1;
+    for (;;) {
+        if (c == ESC) return escapeKey(fd,&pending);
+        if (c < 128) return c;
+        if (c < 0xc2 || c > 0xf4) { c = readByte(fd,1); continue; }
+        int need = c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+        char bytes[4] = {(char)c};
+        int n = 1;
+        while (n < need) {
+            c = readByte(fd,1);
+            if ((c & 0xc0) != 0x80) break;
+            bytes[n++] = (char)c;
+        }
+        // 다음 키의 첫 바이트가 먼저 왔다면 버리지 않고 다시 해석한다.
+        if (n != need) continue;
+        mbstate_t state = {0};
+        wchar_t wc;
+        if (mbrtowc(&wc,bytes,n,&state) == (size_t)n && wc <= 0x10ffff)
+            return wc;
+        c = readByte(fd,1);
     }
 }
 
@@ -733,10 +865,6 @@ void editorUpdateSyntax(erow *row) {
     for (;;) {
         int previous = row->hl_state;
         state = highlightLine(row,state);
-        // 제어 문자는 주석이나 문자열 안에서도 터미널 명령으로 보내지 않는다.
-        for (int i = 0; i < row->rsize; i++) {
-            if (iscntrl((unsigned char)row->render[i])) row->hl[i] = HL_NONPRINT;
-        }
         row->hl_state = state;
         if (previous == state || row->idx+1 >= E.numrows) break;
         row++;
@@ -759,40 +887,33 @@ int editorSyntaxToColor(int hl) {
 
 // 줄 단위 편집과 파일 입출력
 
-// 원문을 편집한 뒤 표시용 문자열을 다시 만들고 그
-// 길이에 맞춰 강조 정보도 갱신한다.
+// 탭을 제외한 원문은 바이트 그대로 복사한다. 표시 열을 별도로 세어
+// 한글이 탭 앞에 있어도 다음 탭 위치가 일정하게 맞는다.
 void editorUpdateRow(erow *row) {
-    unsigned int tabs = 0, nonprint = 0;
-    int j, idx;
-
-   // 탭은 화면에서 여러 칸을 차지한다.
-   // 원문은 그대로 두고 render에만 공백을 채운다.
-    free(row->render);
-    for (j = 0; j < row->size; j++)
-        if (row->chars[j] == TAB) tabs++;
-
-    // 크기 계산 중 작은 정수형의 범위를 넘지 않도록 넓은 형으로 먼저 계산한다.
-    unsigned long long allocsize =
-        (unsigned long long) row->size + tabs*8 + nonprint*9 + 1;
-    if (allocsize > UINT32_MAX) {
-        printf("Some line of the edited file is too long for kilo\n");
+    size_t capacity = (size_t)row->size+1;
+    for (int i = 0; i < row->size; i++)
+        if (row->chars[i]==TAB) capacity += 7;
+    if (capacity > INT_MAX) {
+        fprintf(stderr,"Line too long\n");
         exit(1);
     }
-
-    row->render = malloc(row->size + tabs*8 + nonprint*9 + 1);
-    idx = 0;
-    for (j = 0; j < row->size; j++) {
-        if (row->chars[j] == TAB) {
-            row->render[idx++] = ' ';
-            while((idx+1) % 8 != 0) row->render[idx++] = ' ';
+    free(row->render);
+    row->render = malloc(capacity);
+    int col = 0, out = 0;
+    for (int i = 0; i < row->size;) {
+        Glyph g = glyphAt(row->chars+i,row->size-i,col);
+        if (row->chars[i] == TAB) {
+            memset(row->render+out,' ',g.cells);
+            out += g.cells;
         } else {
-            row->render[idx++] = row->chars[j];
+            memcpy(row->render+out,row->chars+i,g.bytes);
+            out += g.bytes;
         }
+        col += g.cells;
+        i += g.bytes;
     }
-    row->rsize = idx;
-    row->render[idx] = '\0';
-
-    // 공백으로 펼친 뒤의 위치에 맞춰 색을 다시 배정한다.
+    row->rsize = out;
+    row->render[out] = '\0';
     editorUpdateSyntax(row);
 }
 
@@ -805,9 +926,11 @@ void editorInsertRow(int at, char *s, size_t len) {
         memmove(E.row+at+1,E.row+at,sizeof(E.row[0])*(E.numrows-at));
         for (int j = at+1; j <= E.numrows; j++) E.row[j].idx++;
     }
+    E.row[at].ending = E.ending;
     E.row[at].size = len;
     E.row[at].chars = malloc(len+1);
-    memcpy(E.row[at].chars,s,len+1);
+    memcpy(E.row[at].chars,s,len);
+    E.row[at].chars[len] = '\0';
     E.row[at].hl = NULL;
     // 삽입 전 뒷줄이 받던 상태와 비교해 재검사가 필요한지 결정한다.
     E.row[at].hl_state = at ? E.row[at-1].hl_state : 0;
@@ -841,53 +964,45 @@ void editorDelRow(int at) {
     E.dirty++;
 }
 
-// 모든 원문 줄을 하나의 버퍼로 이어 붙인다. 각 줄 끝에는 줄바꿈을 붙인다.
-// *buflen은 디스크에 기록할 바이트 수이며 버퍼 맨
-// 끝의 널 문자는 포함하지 않는다.
+// 화면에 보이지 않는 UTF-8 서명과 줄바꿈도 복구한다. 마지막 줄에
+// 줄바꿈이 없던 파일은 저장만 해도 한 바이트가 추가되는 일을 피한다.
 char *editorRowsToString(int *buflen) {
-    char *buf = NULL, *p;
-    int totlen = 0;
-    int j;
-
-    // 한 번에 할당할 수 있도록 전체 길이를 먼저 합산한다.
-    for (j = 0; j < E.numrows; j++)
-        totlen += E.row[j].size+1; /* 줄바꿈 한 바이트 포함 */
-    *buflen = totlen;
-    totlen++; /* 메모리에서만 쓸 널 문자 자리 */
-
-    p = buf = malloc(totlen);
-    for (j = 0; j < E.numrows; j++) {
-        memcpy(p,E.row[j].chars,E.row[j].size);
-        p += E.row[j].size;
-        *p = '\n';
-        p++;
+    size_t capacity = 4;
+    for (int i = 0; i < E.numrows; i++) capacity += (size_t)E.row[i].size+2;
+    char *buf = malloc(capacity), *p = buf;
+    if (E.bom) {
+        memcpy(p,"\xef\xbb\xbf",3);
+        p += 3;
+    }
+    for (int i = 0; i < E.numrows; i++) {
+        erow *row = &E.row[i];
+        memcpy(p,row->chars,row->size);
+        p += row->size;
+        enum lineEnding ending = row->ending;
+        if (ending == NO_EOL && i+1 < E.numrows) ending = E.ending;
+        if (ending == CRLF) *p++ = '\r';
+        if (ending != NO_EOL) *p++ = '\n';
     }
     *p = '\0';
+    *buflen = p-buf;
     return buf;
 }
 
-// 원문의 at 위치에 바이트 하나를 끼워 넣고 표시용 문자열을 다시 만든다.
-void editorRowInsertChar(erow *row, int at, int c) {
-    if (at > row->size) {
-        // 줄 끝보다 멀리 있는 위치에 삽입하면 그 사이를 공백으로 채운다.
-        int padlen = at-row->size;
-        // 새 문자와 맨 끝의 널 문자까지 두 칸을 더 확보한다.
-        row->chars = realloc(row->chars,row->size+padlen+2);
-        memset(row->chars+row->size,' ',padlen);
-        row->chars[row->size+padlen+1] = '\0';
-        row->size += padlen+1;
-    } else {
-        // 줄 중간에서는 널 문자를 포함한 뒷부분을 한 칸 오른쪽으로 옮긴다.
-        row->chars = realloc(row->chars,row->size+2);
-        memmove(row->chars+at+1,row->chars+at,row->size-at+1);
-        row->size++;
-    }
-    row->chars[at] = c;
+// 한 글자에 필요한 바이트만큼 자리를 만든다. 널 문자도 함께 옮긴다.
+int editorRowInsertChar(erow *row, int at, int c) {
+    char bytes[MB_LEN_MAX];
+    int n = keyBytes(c,bytes);
+    if (!n || at < 0 || at > row->size || row->size > INT_MAX-n-1) return 0;
+    row->chars = realloc(row->chars,row->size+n+1);
+    memmove(row->chars+at+n,row->chars+at,row->size-at+1);
+    memcpy(row->chars+at,bytes,n);
+    row->size += n;
     editorUpdateRow(row);
     E.dirty++;
+    return n;
 }
 
-// 줄 끝에 len바이트를 덧붙인다. 두 줄을 합칠 때도 이 함수를 쓴다.
+// 줄 끝에 다음 줄을 이어 붙인 뒤 표시 문자열과 구문 강조를 갱신한다.
 void editorRowAppendString(erow *row, char *s, size_t len) {
     row->chars = realloc(row->chars,row->size+len+1);
     memcpy(row->chars+row->size,s,len);
@@ -897,105 +1012,67 @@ void editorRowAppendString(erow *row, char *s, size_t len) {
     E.dirty++;
 }
 
-// 지정한 바이트 뒤의 내용을 널 문자까지 한 칸씩 앞으로 당긴다.
+// at은 원문에서 지울 글자의 첫 바이트다. 뒤따르는 결합 문자도 함께 지운다.
 void editorRowDelChar(erow *row, int at) {
-    if (row->size <= at) return;
-    memmove(row->chars+at,row->chars+at+1,row->size-at);
-    row->size--;
+    if (at < 0 || at >= row->size) return;
+    int n = glyphAt(row->chars+at,row->size-at,0).bytes;
+    memmove(row->chars+at,row->chars+at+n,row->size-at-n+1);
+    row->size -= n;
     editorUpdateRow(row);
     E.dirty++;
 }
 
-// 화면 좌표에 스크롤 오프셋을 더해 실제로 편집할 파일 위치를 찾는다.
+// 커서는 항상 원문을 기준으로 이동한다. 가로 스크롤은 그릴 때 조정한다.
 void editorInsertChar(int c) {
-    int filerow = E.rowoff+E.cy;
-    int filecol = E.coloff+E.cx;
-    erow *row = (filerow >= E.numrows) ? NULL : &E.row[filerow];
-
-    // 파일 끝 아래에 커서가 있다면 해당 위치까지 빈 줄부터 만든다.
-    if (!row) {
-        while(E.numrows <= filerow)
-            editorInsertRow(E.numrows,"",0);
-    }
-    row = &E.row[filerow];
-    editorRowInsertChar(row,filecol,c);
-    // 화면 오른쪽 끝에서는 커서를 그대로 두고 보이는 범위를 옮긴다.
-    if (E.cx == E.screencols-1)
-        E.coloff++;
-    else
-        E.cx++;
-    E.dirty++;
+    if (!currentRow()) editorInsertRow(E.cy,"",0);
+    E.cx += editorRowInsertChar(currentRow(),E.cx,c);
+    E.goalcol = -1;
 }
 
-// Enter를 누르면 줄 맨 앞에서는 빈 줄을 만들고,
-// 그 밖에서는 커서 기준으로 줄을 나눈다.
+// Enter는 커서 앞뒤를 두 줄로 나눈다. 원래 줄의 끝에서도 빈 줄이 생긴다.
 void editorInsertNewline(void) {
-    int filerow = E.rowoff+E.cy;
-    int filecol = E.coloff+E.cx;
-    erow *row = (filerow >= E.numrows) ? NULL : &E.row[filerow];
-
-    if (!row) {
-        if (filerow == E.numrows) {
-            editorInsertRow(filerow,"",0);
-            goto fixcursor;
-        }
-        return;
-    }
-    // 줄 끝을 지난 위치는 마지막 바이트 바로 다음으로 맞춘다.
-    if (filecol >= row->size) filecol = row->size;
-    if (filecol == 0) {
-        editorInsertRow(filerow,"",0);
+    erow *row = currentRow();
+    if (!row || E.cx == 0) {
+        editorInsertRow(E.cy,"",0);
     } else {
-        // 커서 오른쪽 내용을 다음 줄로 복사하고 현재 줄은 커서 앞에서 끊는다.
-        editorInsertRow(filerow+1,row->chars+filecol,row->size-filecol);
-        // 줄을 추가할 때 realloc이 배열을 옮겼을 수 있어 주소를 다시 구한다.
-        row = &E.row[filerow];
-        row->chars[filecol] = '\0';
-        row->size = filecol;
+        editorInsertRow(E.cy+1,row->chars+E.cx,row->size-E.cx);
+        // 삽입 중에 줄 배열의 주소가 바뀌었을 수 있다.
+        row = currentRow();
+        E.row[E.cy+1].ending = row->ending;
+        row->ending = E.ending;
+        row->chars[E.cx] = '\0';
+        row->size = E.cx;
         editorUpdateRow(row);
     }
-fixcursor:
-    // 다음 줄을 화면에 표시하고 수평 위치를 줄 시작으로 되돌린다.
-    if (E.cy == E.screenrows-1) {
-        E.rowoff++;
-    } else {
-        E.cy++;
-    }
+    E.cy++;
     E.cx = 0;
-    E.coloff = 0;
+    E.goalcol = -1;
 }
 
-// 백스페이스처럼 커서 바로 앞의 바이트를 지운다. 파일 맨 앞에서는 할 일이 없다.
-void editorDelChar(void) {
-    int filerow = E.rowoff+E.cy;
-    int filecol = E.coloff+E.cx;
-    erow *row = (filerow >= E.numrows) ? NULL : &E.row[filerow];
-
-    if (!row || (filecol == 0 && filerow == 0)) return;
-    if (filecol == 0) {
-        // 줄 시작에서 지우는 것은 앞 줄의 줄바꿈을 지우는 것과 같다.
-        // 현재 줄을 앞 줄에 붙이고 커서를 두 부분의 경계에 놓는다.
-        filecol = E.row[filerow-1].size;
-        editorRowAppendString(&E.row[filerow-1],row->chars,row->size);
-        editorDelRow(filerow);
-        if (E.cy == 0)
-            E.rowoff--;
-        else
-            E.cy--;
-        E.cx = filecol;
-        if (E.cx >= E.screencols) {
-            int shift = (E.screencols-E.cx)+1;
-            E.cx -= shift;
-            E.coloff += shift;
-        }
-    } else {
-        editorRowDelChar(row,filecol-1);
-        if (E.cx == 0 && E.coloff)
-            E.coloff--;
-        else
-            E.cx--;
+// Delete는 커서에 있는 글자를 지운다. 줄 끝에서는 다음 줄과 합친다.
+static void editorDeleteForward(void) {
+    erow *row = currentRow();
+    if (!row) return;
+    if (E.cx < row->size) {
+        editorRowDelChar(row,E.cx);
+    } else if (E.cy+1 < E.numrows) {
+        erow *next = &E.row[E.cy+1];
+        editorRowAppendString(row,next->chars,next->size);
+        row->ending = next->ending;
+        editorDelRow(E.cy+1);
     }
-    E.dirty++;
+    E.goalcol = -1;
+}
+
+// Backspace는 커서를 앞 글자 경계로 옮긴 뒤 Delete와 같은 경로를 쓴다.
+void editorDelChar(void) {
+    if (E.cx > 0) {
+        E.cx = previousGlyph(currentRow()->chars,E.cx);
+    } else if (E.cy > 0) {
+        E.cy--;
+        E.cx = currentRow()->size;
+    } else return;
+    editorDeleteForward();
 }
 
 // 파일을 줄 단위로 읽는다. 파일이 아직 없으면 이름만 남겨 두고 1을 반환한다.
@@ -1022,16 +1099,48 @@ int editorOpen(char *filename) {
     size_t linecap = 0;
     ssize_t linelen;
     while((linelen = getline(&line,&linecap,fp)) != -1) {
-        if (linelen && (line[linelen-1] == '\n' || line[linelen-1] == '\r'))
+        enum lineEnding ending = NO_EOL;
+        if (linelen && line[linelen-1] == '\n') {
+            ending = LF;
             line[--linelen] = '\0';
-        if (!E.numrows && E.syntax==SYNTAX_NONE && shellShebang(line))
+            if (linelen && line[linelen-1] == '\r') {
+                ending = CRLF;
+                line[--linelen] = '\0';
+            }
+        }
+        if (!E.numrows && ending!=NO_EOL) E.ending = ending;
+        char *text = line;
+        if (!E.numrows && linelen >= 3 && !memcmp(line,"\xef\xbb\xbf",3)) {
+            E.bom = 1;
+            text += 3;
+            linelen -= 3;
+        }
+        if (!E.numrows && E.syntax==SYNTAX_NONE && shellShebang(text))
             E.syntax = SYNTAX_SHELL;
-        editorInsertRow(E.numrows,line,linelen);
+        editorInsertRow(E.numrows,text,linelen);
+        E.row[E.numrows-1].ending = ending;
+    }
+    if (ferror(fp)) {
+        perror("Reading file");
+        exit(1);
     }
     free(line);
     fclose(fp);
     // 읽어 들이면서 줄 삽입 함수가 올린 변경 표시를 초기화한다.
     E.dirty = 0;
+    return 0;
+}
+
+// 쓰기가 중단되거나 글자의 일부만 전달돼도 나머지 바이트를 이어 쓴다.
+static int writeAll(int fd, const char *buf, size_t len) {
+    while (len) {
+        ssize_t n = write(fd,buf,len);
+        if (n < 0 && errno == EINTR) continue;
+        if (!n) errno = EIO;
+        if (n <= 0) return -1;
+        buf += n;
+        len -= n;
+    }
     return 0;
 }
 
@@ -1043,10 +1152,8 @@ int editorSave(void) {
     int fd = open(E.filename,O_RDWR|O_CREAT,0644);
     if (fd == -1) goto writeerr;
 
-    // 파일을 새 길이에 맞춘 뒤 한 번에 쓴다.
-    // 쓰기가 실패해도 이미 길이가 바뀌었을 수 있다.
-    if (ftruncate(fd,len) == -1) goto writeerr;
-    if (write(fd,buf,len) != len) goto writeerr;
+    // 새 내용을 다 쓴 다음 이전 파일에서 남은 뒷부분을 잘라낸다.
+    if (writeAll(fd,buf,len) < 0 || ftruncate(fd,len) < 0) goto writeerr;
 
     close(fd);
     free(buf);
@@ -1090,130 +1197,119 @@ void abFree(struct abuf *ab) {
     free(ab->b);
 }
 
-// 현재 편집 상태 E를 읽어 본문, 상태 표시줄,
-// 메시지와 커서 위치를 순서대로 구성한다.
-void editorRefreshScreen(void) {
-    int y;
-    erow *r;
-    char buf[32];
-    struct abuf ab = ABUF_INIT;
-
-    abAppend(&ab,"\x1b[?25l",6); /* 다시 그리는 동안 커서를 숨긴다. */
-    abAppend(&ab,"\x1b[H",3); /* 왼쪽 위에서 시작한다. */
-    for (y = 0; y < E.screenrows; y++) {
-        int filerow = E.rowoff+y;
-
-        // 파일의 마지막 줄 아래에는 물결표를 그린다.
-        // 빈 파일에는 시작 안내도 표시한다.
-        if (filerow >= E.numrows) {
-            if (E.numrows == 0 && y == E.screenrows/3) {
-                char welcome[80];
-                int welcomelen = snprintf(welcome,sizeof(welcome),
-                    "Kilo editor -- verison %s\x1b[0K\r\n", KILO_VERSION);
-                int padding = (E.screencols-welcomelen)/2;
-                if (padding) {
-                    abAppend(&ab,"~",1);
-                    padding--;
-                }
-                while(padding--) abAppend(&ab," ",1);
-                abAppend(&ab,welcome,welcomelen);
-            } else {
-                abAppend(&ab,"~\x1b[0K\r\n",7);
+// 화면에서 [left, left+limit) 칸에 들어오는 글자만 보낸다.
+// 두 칸짜리 글자가 왼쪽 경계에 걸리면 남은 칸만큼 공백을 둔다.
+// 오른쪽에 한 칸만 남았다면 두 칸짜리 글자 전체를 생략한다.
+static int drawText(struct abuf *ab, const char *s, int len,
+                    const unsigned char *hl, int left, int limit) {
+    int col = 0, used = 0, color = -1;
+    for (int i = 0; i < len && used < limit;) {
+        Glyph g = glyphAt(s+i,len-i,col);
+        int start = col;
+        col += g.cells;
+        int pos = i;
+        i += g.bytes;
+        if (col <= left) continue;
+        if (start < left || s[pos] == TAB) {
+            for (int j = start < left ? left : start; j < col && used < limit; j++) {
+                abAppend(ab," ",1);
+                used++;
             }
             continue;
         }
-
-        r = &E.row[filerow];
-
-        // 가로로 스크롤한 만큼 건너뛰고 화면 너비만큼만 표시한다.
-        int len = r->rsize - E.coloff;
-        int current_color = -1;
-        if (len > 0) {
-            if (len > E.screencols) len = E.screencols;
-            char *c = r->render+E.coloff;
-            unsigned char *hl = r->hl+E.coloff;
-            int j;
-            for (j = 0; j < len; j++) {
-                // 제어 문자를 터미널 명령으로 보내지 않고
-                // 반전한 기호로 보여 준다.
-                if (hl[j] == HL_NONPRINT) {
-                    char sym;
-                    abAppend(&ab,"\x1b[7m",4);
-                    if (c[j] <= 26)
-                        sym = '@'+c[j];
-                    else
-                        sym = '?';
-                    abAppend(&ab,&sym,1);
-                    abAppend(&ab,"\x1b[0m",4);
-                    current_color = -1;
-                } else if (hl[j] == HL_NORMAL) {
-                    if (current_color != -1) {
-                        abAppend(&ab,"\x1b[39m",5);
-                        current_color = -1;
-                    }
-                    abAppend(&ab,c+j,1);
-                } else {
-                    int color = editorSyntaxToColor(hl[j]);
-                    // 이전 바이트와 색이 다를 때만 색상 변경 명령을 추가한다.
-                    if (color != current_color) {
-                        char buf[16];
-                        int clen = snprintf(buf,sizeof(buf),"\x1b[%dm",color);
-                        current_color = color;
-                        abAppend(&ab,buf,clen);
-                    }
-                    abAppend(&ab,c+j,1);
-                }
-            }
+        if (used+g.cells > limit) break;
+        used += g.cells;
+        if (g.invalid) {
+            // 파일의 제어 문자는 터미널 명령으로 실행하지 않는다.
+            unsigned char c = s[pos];
+            if (c < 32 || c == 127) {
+                char sym = c < 32 ? '@'+c : '?';
+                abAppend(ab,"\x1b[7m",4);
+                abAppend(ab,&sym,1);
+                abAppend(ab,"\x1b[0m",4);
+                color = -1;
+            } else abAppend(ab,"\xef\xbf\xbd",3);
+            continue;
         }
-        abAppend(&ab,"\x1b[39m",5);
+
+        // 글자 중간에는 색 전환 명령을 넣지 않는다.
+        int next = hl && hl[pos]!=HL_NORMAL ? editorSyntaxToColor(hl[pos]) : -1;
+        if (color != next) {
+            char esc[16];
+            int n = snprintf(esc,sizeof(esc),"\x1b[%dm",next == -1 ? 39 : next);
+            abAppend(ab,esc,n);
+            color = next;
+        }
+        abAppend(ab,s+pos,g.bytes);
+    }
+    if (color != -1) abAppend(ab,"\x1b[39m",5);
+    return used;
+}
+
+// 파일 좌표는 유지한 채 화면의 시작 행과 열만 옮긴다.
+// 커서가 가리키는 한글은 가능하면 두 칸 모두 보이도록 한다.
+static int editorScroll(void) {
+    if (E.cy < E.rowoff) E.rowoff = E.cy;
+    if (E.cy >= E.rowoff+E.screenrows) E.rowoff = E.cy-E.screenrows+1;
+    erow *row = currentRow();
+    int col = columnAt(row,E.cx,NULL);
+    int width = 1;
+    if (row && E.cx < row->size && row->chars[E.cx]!=TAB &&
+        glyphAt(row->chars+E.cx,row->size-E.cx,col).cells == 2 && E.screencols > 1)
+        width = 2;
+    if (col < E.coloff) E.coloff = col;
+    if (col+width > E.coloff+E.screencols) E.coloff = col+width-E.screencols;
+    return col-E.coloff;
+}
+
+// 한글 파일 이름과 검색 메시지도 본문과 같은 규칙으로 자른다.
+// 오른쪽의 줄 번호를 먼저 예약해 파일 이름이 길어도 전체 너비를 지킨다.
+static void drawStatus(struct abuf *ab) {
+    char info[64], position[48];
+    int n = snprintf(info,sizeof(info)," - %d lines%s",E.numrows,
+                     E.dirty ? " (modified)" : "");
+    int right = snprintf(position,sizeof(position),"%d/%d",E.cy+1,E.numrows);
+    int space = E.screencols;
+    abAppend(ab,"\x1b[0K\x1b[7m",8);
+    if (right+1 < space) space -= right;
+    else right = 0;
+    int used = drawText(ab,E.filename,strlen(E.filename),NULL,0,space);
+    used += drawText(ab,info,n,NULL,0,space-used);
+    while (used++ < space) abAppend(ab," ",1);
+    if (right) abAppend(ab,position,right);
+    abAppend(ab,"\x1b[0m\r\n\x1b[0K",10);
+    if (time(NULL)-E.statusmsg_time < 5)
+        drawText(ab,E.statusmsg,strlen(E.statusmsg),NULL,0,E.screencols);
+}
+
+// 본문, 상태 표시줄, 커서 이동 명령을 한 버퍼에 모아 출력한다.
+void editorRefreshScreen(void) {
+    struct abuf ab = ABUF_INIT;
+    int cx = editorScroll();
+    abAppend(&ab,"\x1b[?25l\x1b[H",9);
+    for (int y = 0; y < E.screenrows; y++) {
+        int line = E.rowoff+y;
+        // 오른쪽 끝 칸에 걸친 글자를 지우지 않도록 빈 줄을 먼저 만든다.
         abAppend(&ab,"\x1b[0K",4);
+        if (line < E.numrows) {
+            erow *r = &E.row[line];
+            drawText(&ab,r->render,r->rsize,r->hl,E.coloff,E.screencols);
+        } else if (!E.numrows && y == E.screenrows/3) {
+            const char welcome[] = "Kilo editor -- version " KILO_VERSION;
+            int len = sizeof(welcome)-1;
+            int pad = (E.screencols-len)/2;
+            for (int i = 0; i < pad; i++) abAppend(&ab,i ? " " : "~",1);
+            drawText(&ab,welcome,len,NULL,0,E.screencols);
+        } else {
+            abAppend(&ab,"~",1);
+        }
         abAppend(&ab,"\r\n",2);
     }
-
-    // 아래 두 줄 중 첫 줄에는 왼쪽에 파일 정보, 오른쪽에 현재
-    // 줄 번호와 전체 줄 수를 표시한다.
-    abAppend(&ab,"\x1b[0K",4);
-    abAppend(&ab,"\x1b[7m",4);
-    char status[80], rstatus[80];
-    int len = snprintf(status, sizeof(status), "%.20s - %d lines %s",
-        E.filename, E.numrows, E.dirty ? "(modified)" : "");
-    int rlen = snprintf(rstatus, sizeof(rstatus),
-        "%d/%d",E.rowoff+E.cy+1,E.numrows);
-    if (len > E.screencols) len = E.screencols;
-    abAppend(&ab,status,len);
-    while(len < E.screencols) {
-        if (E.screencols - len == rlen) {
-            abAppend(&ab,rstatus,rlen);
-            break;
-        } else {
-            abAppend(&ab," ",1);
-            len++;
-        }
-    }
-    abAppend(&ab,"\x1b[0m\r\n",6);
-
-    // 두 번째 줄은 메시지 영역이다. 설정한 뒤 5초가 지나면 다시 그릴 때 숨긴다.
-    abAppend(&ab,"\x1b[0K",4);
-    int msglen = strlen(E.statusmsg);
-    if (msglen && time(NULL)-E.statusmsg_time < 5)
-        abAppend(&ab,E.statusmsg,msglen <= E.screencols ? msglen : E.screencols);
-
-    // 터미널 좌표는 1부터 시작한다. 커서 앞의 탭을 공백으로 펼치면 원문 위치와
-    // 화면 열이 달라지므로 실제로 차지하는 칸 수를 다시 센다.
-    int j;
-    int cx = 1;
-    int filerow = E.rowoff+E.cy;
-    erow *row = (filerow >= E.numrows) ? NULL : &E.row[filerow];
-    if (row) {
-        for (j = E.coloff; j < (E.cx+E.coloff); j++) {
-            if (j < row->size && row->chars[j] == TAB) cx += 7-((cx)%8);
-            cx++;
-        }
-    }
-    snprintf(buf,sizeof(buf),"\x1b[%d;%dH",E.cy+1,cx);
-    abAppend(&ab,buf,strlen(buf));
-    abAppend(&ab,"\x1b[?25h",6); /* 새 위치에서 커서를 다시 표시한다. */
-    write(STDOUT_FILENO,ab.b,ab.len);
+    drawStatus(&ab);
+    char buf[48];
+    int len = snprintf(buf,sizeof(buf),"\x1b[%d;%dH\x1b[?25h",E.cy-E.rowoff+1,cx+1);
+    abAppend(&ab,buf,len);
+    if (writeAll(STDOUT_FILENO,ab.b,ab.len) < 0) exit(1);
     abFree(&ab);
 }
 
@@ -1229,187 +1325,144 @@ void editorSetStatusMessage(const char *fmt, ...) {
 
 // 입력할 때마다 결과를 갱신하는 검색 모드
 
-#define KILO_QUERY_LEN 256
+// 표시용 문자열의 탭은 여러 공백이므로 검색은 항상 원문에서 한다.
+// 같은 줄에 여러 결과가 있으면 커서 다음(또는 이전) 결과를 먼저 고른다.
+static int findMatch(const char *query, int direction, int again) {
+    if (!*query || !E.numrows) return 0;
+    int line = again ? E.cy : 0;
+    for (int count = 0; count < E.numrows+again; count++) {
+        erow *row = &E.row[line];
+        const char *start = row->chars;
+        const char *match = NULL;
+        if (direction > 0) {
+            int from = again && !count ? E.cx+1 : 0;
+            if (from <= row->size) match = strstr(start+from,query);
+        } else {
+            int stop = again && !count ? E.cx : row->size;
+            const char *p = start;
+            while ((p = strstr(p,query)) && p-start < stop) {
+                match = p;
+                p++;
+            }
+        }
+        if (match) {
+            E.cy = line;
+            E.cx = match-start;
+            E.goalcol = -1;
+            E.coloff = 0;
+            // 검색 위치는 원문 바이트, 강조 배열의 위치는 render 바이트다.
+            int first, last;
+            int col = columnAt(row,E.cx,&first);
+            int end = columnAt(row,E.cx+(int)strlen(query),&last);
+            paint(row,first,last,HL_MATCH);
+            if (end > E.screencols)
+                E.coloff = end-col > E.screencols ? col : end-E.screencols;
+            return 1;
+        }
+        line += direction;
+        if (line == E.numrows) line = 0;
+        if (line < 0) line = E.numrows-1;
+    }
+    return 0;
+}
 
-// 검색어가 바뀌면 처음부터 찾는다. 방향키는 다음 또는 이전 줄을 찾고,
-// Enter는 현재 위치를 확정하며 Esc는 검색을 시작한 위치로 돌아간다.
+// 검색어가 길면 마지막으로 입력한 글자가 보이는 위치부터 표시한다.
+static void searchPrompt(char *query, int len) {
+    erow view = {.chars=query,.size=len};
+    int width = columnAt(&view,len,NULL);
+    int available = E.screencols-8;
+    if (available < 2) available = E.screencols;
+    int pos = 0;
+    if (width > available) {
+        pos = byteAtColumn(&view,width-available);
+        if (columnAt(&view,pos,NULL) < width-available)
+            pos += glyphAt(query+pos,len-pos,0).bytes;
+    }
+    editorSetStatusMessage("%s%s (Use ESC/Arrows/Enter)",
+                           E.screencols >= 10 ? "Search: " : "",query+pos);
+}
+
+// Enter는 현재 결과를 확정하고 Esc는 원래 커서와 스크롤 위치를 복구한다.
 void editorFind(int fd) {
     char query[KILO_QUERY_LEN+1] = {0};
-    int qlen = 0;
-    int last_match = -1; /* 직전에 찾은 줄. -1이면 처음부터 찾는다. */
-    int find_next = 0; /* 1은 아래쪽, -1은 위쪽으로 검색 */
-    int saved_hl_line = -1;  /* 원래 강조 정보를 보관한 줄이 없으면 -1 */
-    char *saved_hl = NULL;
-
-// 일치한 부분의 색만 잠시 바꾼다.
-// 결과가 바뀌거나 검색이 끝나면 원래 강조 정보를 복구한다.
-#define FIND_RESTORE_HL do { \
-    if (saved_hl) { \
-        memcpy(E.row[saved_hl_line].hl,saved_hl, E.row[saved_hl_line].rsize); \
-        free(saved_hl); \
-        saved_hl = NULL; \
-    } \
-} while (0)
-
-    // 취소했을 때 같은 화면으로 돌아가려면
-    // 커서와 스크롤 위치를 모두 기억해야 한다.
-    int saved_cx = E.cx, saved_cy = E.cy;
-    int saved_coloff = E.coloff, saved_rowoff = E.rowoff;
-
-    while(1) {
-        editorSetStatusMessage(
-            "Search: %s (Use ESC/Arrows/Enter)", query);
+    int len = 0, found = 0;
+    int cx = E.cx, cy = E.cy, goal = E.goalcol;
+    int left = E.coloff, top = E.rowoff;
+    for (;;) {
+        searchPrompt(query,len);
         editorRefreshScreen();
-
         int c = editorReadKey(fd);
-        if (c == DEL_KEY || c == CTRL_H || c == BACKSPACE) {
-            if (qlen != 0) query[--qlen] = '\0';
-            last_match = -1;
-        } else if (c == ESC || c == ENTER) {
+        // 원문은 그대로이므로 그 줄의 구문 강조를 다시 계산하면 검색 색이 지워진다.
+        if (found) editorUpdateSyntax(currentRow());
+        if (c == ESC || c == ENTER) {
             if (c == ESC) {
-                E.cx = saved_cx; E.cy = saved_cy;
-                E.coloff = saved_coloff; E.rowoff = saved_rowoff;
+                E.cx = cx;
+                E.cy = cy;
+                E.goalcol = goal;
+                E.coloff = left;
+                E.rowoff = top;
             }
-            FIND_RESTORE_HL;
             editorSetStatusMessage("");
             return;
-        } else if (c == ARROW_RIGHT || c == ARROW_DOWN) {
-            find_next = 1;
-        } else if (c == ARROW_LEFT || c == ARROW_UP) {
-            find_next = -1;
-        } else if (isprint(c)) {
-            if (qlen < KILO_QUERY_LEN) {
-                query[qlen++] = c;
-                query[qlen] = '\0';
-                last_match = -1;
+        }
+        int direction = 1, again = 0;
+        if (c == DEL_KEY || c == CTRL_H || c == BACKSPACE) {
+            len = previousGlyph(query,len);
+        } else if (c == ARROW_RIGHT || c == ARROW_DOWN ||
+                   c == ARROW_LEFT || c == ARROW_UP) {
+            again = found;
+            if (again && (c == ARROW_LEFT || c == ARROW_UP)) direction = -1;
+        } else {
+            char bytes[MB_LEN_MAX];
+            int n = keyBytes(c,bytes);
+            if (n && len+n <= KILO_QUERY_LEN) {
+                memcpy(query+len,bytes,n);
+                len += n;
             }
         }
-
-        // 검색어가 바뀌어 이전 결과가 무효가 됐다면 정방향 검색을 시작한다.
-        if (last_match == -1) find_next = 1;
-        if (find_next) {
-            char *match = NULL;
-            int match_offset = 0;
-            int i, current = last_match;
-
-            // 파일 끝에서는 처음으로 돌아간다. 한 바퀴만 돌도록
-            // 줄 수를 상한으로 둔다.
-            for (i = 0; i < E.numrows; i++) {
-                current += find_next;
-                if (current == -1) current = E.numrows-1;
-                else if (current == E.numrows) current = 0;
-                // 각 줄의 표시용 문자열에서 첫 번째 일치 위치를 찾는다.
-                match = strstr(E.row[current].render,query);
-                if (match) {
-                    match_offset = match-E.row[current].render;
-                    break;
-                }
-            }
-            find_next = 0;
-
-            // 이전 결과의 임시 강조를 지운 뒤 새 결과에만 검색 색을 입힌다.
-            FIND_RESTORE_HL;
-
-            if (match) {
-                erow *row = &E.row[current];
-                last_match = current;
-                if (row->hl) {
-                    saved_hl_line = current;
-                    saved_hl = malloc(row->rsize);
-                    memcpy(saved_hl,row->hl,row->rsize);
-                    memset(row->hl+match_offset,HL_MATCH,qlen);
-                }
-                E.cy = 0;
-                E.cx = match_offset;
-                E.rowoff = current;
-                E.coloff = 0;
-                // 일치한 부분이 오른쪽 화면 밖에 있으면 가로로 스크롤한다.
-                if (E.cx > E.screencols) {
-                    int diff = E.cx - E.screencols;
-                    E.cx -= diff;
-                    E.coloff += diff;
-                }
-            }
-        }
+        query[len] = '\0';
+        found = findMatch(query,direction,again);
     }
 }
 
 // 커서 이동과 편집 명령 처리
 
-// 커서가 화면 가장자리에 닿으면 스크롤 위치를 바꾼다.
-// 줄 경계에서는 이웃 줄로 넘어간다.
+// 위아래로 이동하는 동안 원하는 화면 열을 기억한다. 짧은 줄을 지나
+// 다시 긴 줄에 도착하면 원래 열로 돌아간다.
 void editorMoveCursor(int key) {
-    int filerow = E.rowoff+E.cy;
-    int filecol = E.coloff+E.cx;
-    int rowlen;
-    erow *row = (filerow >= E.numrows) ? NULL : &E.row[filerow];
-
-    switch(key) {
+    erow *row = currentRow();
+    if (key == ARROW_UP || key == ARROW_DOWN || key == PAGE_UP || key == PAGE_DOWN) {
+        if (E.goalcol < 0) E.goalcol = columnAt(row,E.cx,NULL);
+        int delta = key==PAGE_UP || key==PAGE_DOWN ? E.screenrows : 1;
+        E.cy += key==ARROW_UP || key==PAGE_UP ? -delta : delta;
+        if (E.cy < 0) E.cy = 0;
+        if (E.cy > E.numrows) E.cy = E.numrows;
+        E.cx = byteAtColumn(currentRow(),E.goalcol);
+        return;
+    }
+    E.goalcol = -1;
+    switch (key) {
+    case HOME_KEY:
+        E.cx = 0;
+        break;
+    case END_KEY:
+        E.cx = row ? row->size : 0;
+        break;
     case ARROW_LEFT:
-        if (E.cx == 0) {
-            if (E.coloff) {
-                E.coloff--;
-            } else {
-                // 가로로 더 돌아갈 곳이 없다면 앞 줄의 끝으로 이동한다.
-                if (filerow > 0) {
-                    E.cy--;
-                    E.cx = E.row[filerow-1].size;
-                    if (E.cx > E.screencols-1) {
-                        E.coloff = E.cx-E.screencols+1;
-                        E.cx = E.screencols-1;
-                    }
-                }
-            }
-        } else {
-            E.cx -= 1;
+        if (E.cx) E.cx = previousGlyph(row->chars,E.cx);
+        else if (E.cy) {
+            E.cy--;
+            E.cx = currentRow()->size;
         }
         break;
     case ARROW_RIGHT:
-        if (row && filecol < row->size) {
-            if (E.cx == E.screencols-1) {
-                E.coloff++;
-            } else {
-                E.cx += 1;
-            }
-        } else if (row && filecol == row->size) {
-            // 줄 끝에서 오른쪽을 누르면 다음 줄의 첫 열로 이동한다.
-            E.cx = 0;
-            E.coloff = 0;
-            if (E.cy == E.screenrows-1) {
-                E.rowoff++;
-            } else {
-                E.cy += 1;
-            }
-        }
-        break;
-    case ARROW_UP:
-        if (E.cy == 0) {
-            if (E.rowoff) E.rowoff--;
-        } else {
-            E.cy -= 1;
-        }
-        break;
-    case ARROW_DOWN:
-        if (filerow < E.numrows) {
-            if (E.cy == E.screenrows-1) {
-                E.rowoff++;
-            } else {
-                E.cy += 1;
-            }
-        }
-        break;
-    }
-    // 세로 이동으로 더 짧은 줄에 도착했다면 가로 위치를 새 줄의 끝에 맞춘다.
-    filerow = E.rowoff+E.cy;
-    filecol = E.coloff+E.cx;
-    row = (filerow >= E.numrows) ? NULL : &E.row[filerow];
-    rowlen = row ? row->size : 0;
-    if (filecol > rowlen) {
-        E.cx -= filecol-rowlen;
-        if (E.cx < 0) {
-            E.coloff += E.cx;
+        if (row && E.cx < row->size) {
+            E.cx += glyphAt(row->chars+E.cx,row->size-E.cx,0).bytes;
+        } else if (row) {
+            E.cy++;
             E.cx = 0;
         }
+        break;
     }
 }
 
@@ -1423,6 +1476,7 @@ void editorProcessKeypress(int fd) {
 
     int c = editorReadKey(fd);
     switch(c) {
+    case '\n':
     case ENTER:         /* Enter */
         editorInsertNewline();
         break;
@@ -1446,26 +1500,16 @@ void editorProcessKeypress(int fd) {
         editorFind(fd);
         break;
     case BACKSPACE:     /* Backspace */
-    case CTRL_H:        /* Ctrl-h */
-    case DEL_KEY:
+    case CTRL_H:
         editorDelChar();
         break;
+    case DEL_KEY:
+        editorDeleteForward();
+        break;
+    case HOME_KEY:
+    case END_KEY:
     case PAGE_UP:
     case PAGE_DOWN:
-        // 먼저 위나 아래 가장자리로 이동한 뒤 한 화면의 줄
-        // 수만큼 방향키 동작을 반복한다.
-        if (c == PAGE_UP && E.cy != 0)
-            E.cy = 0;
-        else if (c == PAGE_DOWN && E.cy != E.screenrows-1)
-            E.cy = E.screenrows-1;
-        {
-        int times = E.screenrows;
-        while(times--)
-            editorMoveCursor(c == PAGE_UP ? ARROW_UP:
-                                            ARROW_DOWN);
-        }
-        break;
-
     case ARROW_UP:
     case ARROW_DOWN:
     case ARROW_LEFT:
@@ -1479,7 +1523,7 @@ void editorProcessKeypress(int fd) {
         // 일반 편집 모드에서는 Esc만 눌러도 아무 동작을 하지 않는다.
         break;
     default:
-        editorInsertChar(c);
+        if (c==TAB || (c>=32 && c<=0x10ffff && wcwidth(c)>=0)) editorInsertChar(c);
         break;
     }
 
@@ -1500,19 +1544,25 @@ void updateWindowSize(void) {
         exit(1);
     }
     E.screenrows -= 2; /* 상태와 안내 메시지에 두 줄을 남긴다. */
+    if (E.screenrows < 1) E.screenrows = 1;
+    if (E.screencols < 1) E.screencols = 1;
+    E.coloff = 0; /* 새 너비에 필요한 만큼만 다시 스크롤한다. */
 }
 
-// 창 크기 변경 신호를 받으면 표시 영역과 커서 위치를 조정하고 즉시 다시 그린다.
-void handleSigWinCh(int unused __attribute__((unused))) {
-    updateWindowSize();
-    if (E.cy > E.screenrows) E.cy = E.screenrows - 1;
-    if (E.cx > E.screencols) E.cx = E.screencols - 1;
-    editorRefreshScreen();
+// 신호 처리 중에는 메모리를 할당하거나 화면을 다시 그리지 않는다.
+void handleSigWinCh(int sig) {
+    (void)sig;
+    resized = 1;
 }
 
 // 빈 문서의 초기 위치와 상태를 설정하고
 // 창 크기 변경 신호에 처리 함수를 연결한다.
 void initEditor(void) {
+    if (!useUtf8()) {
+        fprintf(stderr,"Kilo requires a UTF-8 locale. Try LANG=C.UTF-8.\n");
+        exit(1);
+    }
+    E.goalcol = -1;
     E.cx = 0;
     E.cy = 0;
     E.rowoff = 0;
@@ -1523,7 +1573,11 @@ void initEditor(void) {
     E.filename = NULL;
     E.syntax = SYNTAX_NONE;
     updateWindowSize();
-    signal(SIGWINCH, handleSigWinCh);
+    struct sigaction action = {0};
+    action.sa_handler = handleSigWinCh;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGWINCH,&action,NULL);
 }
 
 // 파일을 읽을 때부터 각 줄에 색을 입힐 수 있도록 언어 규칙을 먼저 선택한다.
