@@ -71,18 +71,9 @@
 #define HL_NUMBER 7
 #define HL_MATCH 8      /* 검색 결과 */
 
-#define HL_HIGHLIGHT_STRINGS (1<<0)
-#define HL_HIGHLIGHT_NUMBERS (1<<1)
-
-// 파일 이름 패턴, 키워드, 주석 구분자, 강조 옵션을 언어별로 묶는다.
-struct editorSyntax {
-    char **filematch;
-    char **keywords;
-    char singleline_comment_start[2];
-    char multiline_comment_start[3];
-    char multiline_comment_end[3];
-    int flags;
-};
+// 파일 이름으로 고른 구문 규칙은 한 문서 안에서 공유한다.
+enum syntax { SYNTAX_NONE, SYNTAX_C, SYNTAX_RISCV, SYNTAX_MAKE,
+              SYNTAX_SHELL, SYNTAX_MARKDOWN };
 
 // 편집 중인 한 줄이다. 저장할 때는 chars를, 화면을 그리거나
 // 검색할 때는 render를 쓴다.
@@ -93,7 +84,7 @@ typedef struct erow {
     char *chars;        /* 탭을 보존한 원문 */
     char *render;       /* 화면에 표시할 문자열 */
     unsigned char *hl;  /* render의 각 바이트에 대응하는 강조 종류 */
-    int hl_oc;          /* 직전 검사에서 여러 줄 주석이 다음 줄까지 이어졌는가 */
+    int hl_state;       /* 다음 줄로 넘길 주석, 따옴표 또는 코드 블록의 상태 */
 } erow;
 
 typedef struct hlcolor {
@@ -115,7 +106,7 @@ struct editorConfig {
     char *filename; /* 편집 중인 파일의 경로 */
     char statusmsg[80];
     time_t statusmsg_time;
-    struct editorSyntax *syntax;    /* 현재 언어 규칙. 없으면 NULL */
+    enum syntax syntax; /* 파일 이름이나 첫 줄로 고른 강조 규칙 */
 };
 
 static struct editorConfig E;
@@ -151,49 +142,58 @@ enum KEY_ACTION{
 
 void editorSetStatusMessage(const char *fmt, ...);
 
-// 언어별 구문 강조 규칙
-
-// 언어를 추가하려면 파일 이름 패턴과 키워드 배열을 만들고 HLDB에 등록한다.
-// 점으로 시작하는 패턴은 파일 이름의 끝과 비교하고 나머지는 이름 안에서 찾는다.
-// 예를 들어 .c는 확장자이고 Makefile은 부분 문자열이다.
-
-// 키워드 끝에 세로줄을 붙이면 그 기호를 제외한 단어를 두 번째 색으로 강조한다.
-// 주석의 시작과 끝은 각각 두 문자로 판별한다. 정규식은 사용하지 않는다.
-
-// C와 C++에서 함께 쓰는 확장자 목록이다.
-char *C_HL_extensions[] = {".c",".h",".cpp",".hpp",".cc",NULL};
-char *C_HL_keywords[] = {
-	// C 키워드
-	"auto","break","case","continue","default","do","else","enum",
-	"extern","for","goto","if","register","return","sizeof","static",
-	"struct","switch","typedef","union","volatile","while","NULL",
-
-	// C++ 키워드
-	"alignas","alignof","and","and_eq","asm","bitand","bitor","class",
-	"compl","constexpr","const_cast","deltype","delete","dynamic_cast",
-	"explicit","export","false","friend","inline","mutable","namespace",
-	"new","noexcept","not","not_eq","nullptr","operator","or","or_eq",
-	"private","protected","public","reinterpret_cast","static_assert",
-	"static_cast","template","this","thread_local","throw","true","try",
-	"typeid","typename","virtual","xor","xor_eq",
-
-	// 자료형은 두 번째 색으로 표시한다.
-        "int|","long|","double|","float|","char|","unsigned|","signed|",
-        "void|","short|","auto|","const|","bool|",NULL
-};
-
-// 파일 이름, 키워드, 주석 구분자, 옵션을 한 항목으로 연결한다.
-struct editorSyntax HLDB[] = {
-    {
-        // C와 C++은 같은 규칙을 사용한다.
-        C_HL_extensions,
-        C_HL_keywords,
-        "//","/*","*/",
-        HL_HIGHLIGHT_STRINGS | HL_HIGHLIGHT_NUMBERS
+// 공백으로 구분한 목록에서 길이와 내용이 모두 같은 단어만 찾는다.
+// 문자열 전체를 복사하지 않고 줄 안의 한 구간을 그대로 비교한다.
+static int wordIn(const char *s, int len, const char *words) {
+    if (len <= 0) return 0;
+    while (*words) {
+        const char *end = strchr(words,' ');
+        int n = end ? (int)(end-words) : (int)strlen(words);
+        if (len == n && !memcmp(s,words,n)) return 1;
+        if (!end) break;
+        words = end+1;
     }
-};
+    return 0;
+}
 
-#define HLDB_ENTRIES (sizeof(HLDB)/sizeof(HLDB[0]))
+// 디렉터리 이름과 중간 확장자는 무시한다. .S와 .s는 모두 RISC-V로 읽는다.
+void editorSelectSyntaxHighlight(const char *filename) {
+    const char *name = strrchr(filename,'/');
+    name = name ? name+1 : filename;
+    const char *ext = strrchr(name,'.');
+    int len = ext ? (int)strlen(ext) : 0;
+    if (wordIn(ext,len,".c .h"))
+        E.syntax = SYNTAX_C;
+    else if (wordIn(ext,len,".s .S .asm .riscv"))
+        E.syntax = SYNTAX_RISCV;
+    else if (wordIn(name,strlen(name),"Makefile makefile GNUmakefile MAKEFILE") ||
+             wordIn(ext,len,".mk .mak .make") || !strncmp(name,"Makefile.",9))
+        E.syntax = SYNTAX_MAKE;
+    else if (wordIn(ext,len,".sh .bash .zsh .ksh .bashrc .bash_profile .zshrc .profile"))
+        E.syntax = SYNTAX_SHELL;
+    else if (wordIn(ext,len,".md .MD .markdown .mdown .mkd"))
+        E.syntax = SYNTAX_MARKDOWN;
+    else
+        E.syntax = SYNTAX_NONE;
+}
+
+// 파일 이름만으로 형식을 고를 수 없을 때는 첫 줄에서 셸 이름을 확인한다.
+// /bin/sh와 /usr/bin/env bash 형태를 모두 처리한다.
+static int shellShebang(const char *line) {
+    if (strncmp(line,"#!",2)) return 0;
+    const char *p = line+2;
+    while (*p) {
+        p += strspn(p," \t");
+        const char *end = p+strcspn(p," \t\r\n");
+        if (end == p) break;
+        const char *name = end;
+        while (name > p && name[-1] != '/') name--;
+        if (*p != '-' && !wordIn(name,end-name,"env"))
+            return wordIn(name,end-name,"sh bash dash ksh zsh ash");
+        p = end;
+    }
+    return 0;
+}
 
 // 터미널 설정과 키 입력
 
@@ -367,164 +367,380 @@ failed:
 
 // 구문 분석과 색상 선택
 
-// 키워드의 일부와 독립된 단어를 구분하기 위해 공백,
-// 문장 부호, 줄 끝을 검사한다.
-int is_separator(int c) {
-    return c == '\0' || isspace(c) || strchr(",.()+-/*=~%[];",c) != NULL;
+// 크기와 위치는 모두 탭을 펼친 render의 바이트 단위다.
+// [start, end) 구간만 칠하고 다음에 검사할 위치를 돌려준다.
+static int paint(erow *row, int start, int end, int color) {
+    if (end > start) memset(row->hl+start,color,end-start);
+    return end;
 }
 
-// 마지막 바이트가 여러 줄 주석에 속하면서 줄 끝에 닫는 구분자가 없다면
-// 다음 줄도 주석으로 시작한다.
-int editorRowHasOpenComment(erow *row) {
-    if (row->hl && row->rsize && row->hl[row->rsize-1] == HL_MLCOMMENT &&
-        (row->rsize < 2 || (row->render[row->rsize-2] != '*' ||
-                            row->render[row->rsize-1] != '/'))) return 1;
+static int isName(int c) {
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+// 십진수와 16진수의 지수 표기는 각각 e와 p 뒤에 부호가 올 수 있다.
+// 0b 접두어와 정수·실수 접미사도 하나의 수로 묶는다.
+static int numberEnd(const char *s, int i) {
+    int hex = s[i]=='0' && (s[i+1]=='x' || s[i+1]=='X');
+    int binary = s[i]=='0' && (s[i+1]=='b' || s[i+1]=='B');
+    if (hex || binary) i += 2;
+    int dot = 0;
+    while (s[i]) {
+        if (hex ? isxdigit((unsigned char)s[i]) : isdigit((unsigned char)s[i])) {
+            i++;
+        } else if (!binary && s[i]=='.' && !dot) {
+            dot = 1;
+            i++;
+        } else break;
+    }
+    if (s[i] && !binary && strchr(hex ? "pP" : "eE",s[i])) {
+        i++;
+        if (s[i]=='+' || s[i]=='-') i++;
+        while (isdigit((unsigned char)s[i])) i++;
+    }
+    return i+strspn(s+i,"uUlLfFiIjJ");
+}
+
+// C99 키워드와 자주 쓰는 표준 헤더의 이름을 구분한다.
+// GNU C에서는 같은 키워드를 밑줄이 붙은 별칭으로도 쓸 수 있다.
+static int cWord(const char *s, int len) {
+    if (wordIn(s,len,"char short int long signed unsigned float double void "
+                     "_Bool _Complex _Imaginary bool complex imaginary "
+                     "size_t ptrdiff_t wchar_t intptr_t uintptr_t intmax_t uintmax_t "
+                     "int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t "
+                     "va_list FILE __auto_type __int128 __int128_t __uint128_t "
+                     "__complex__ __float128 __builtin_va_list"))
+        return HL_KEYWORD2;
+    if (wordIn(s,len,"auto break case const continue default do else enum extern "
+                     "for goto if inline register restrict return sizeof static "
+                     "struct switch typedef union volatile while _Pragma NULL true false "
+                     "asm __asm __asm__ typeof __typeof __typeof__ __extension__ "
+                     "__attribute __attribute__ __alignof __alignof__ __thread "
+                     "__inline __inline__ __restrict __restrict__ __volatile __volatile__ "
+                     "__const __const__ __signed __signed__ __real__ __imag__ "
+                     "__label__ __func__ __FILE__ __LINE__ __DATE__ __TIME__ "
+                     "__FUNCTION__ __PRETTY_FUNCTION__ __COUNTER__ "
+                     "__GNUC__ __GNUC_MINOR__ __STDC__ __STDC_VERSION__") ||
+        (len >= 10 && !memcmp(s,"__builtin_",10)) ||
+        (len >= 9 && (!memcmp(s,"__atomic_",9) || !memcmp(s,"__ATOMIC_",9))) ||
+        (len >= 7 && !memcmp(s,"__sync_",7)))
+        return HL_KEYWORD1;
+    return HL_NORMAL;
+}
+
+// RISC-V의 정수·부동소수점·벡터 레지스터와 자주 쓰는 제어 레지스터다.
+// 별칭과 번호를 모두 지원하고 x32처럼 범위를 벗어난 이름은 제외한다.
+static int riscvRegister(const char *s, int len) {
+    if (len >= 2 && len <= 3 && strchr("xfv",s[0]) && isdigit((unsigned char)s[1])) {
+        if (len == 2) return 1;
+        if (s[1]!='0' && isdigit((unsigned char)s[2]) &&
+            (s[1]-'0')*10+s[2]-'0' < 32) return 1;
+    }
+    return wordIn(s,len,"zero ra sp gp tp fp t0 t1 t2 t3 t4 t5 t6 "
+                  "a0 a1 a2 a3 a4 a5 a6 a7 s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 "
+                  "fa0 fa1 fa2 fa3 fa4 fa5 fa6 fa7 fs0 fs1 fs2 fs3 fs4 fs5 fs6 fs7 "
+                  "fs8 fs9 fs10 fs11 ft0 ft1 ft2 ft3 ft4 ft5 ft6 ft7 ft8 ft9 ft10 ft11 "
+                  "mhartid mstatus mepc mie mip mtvec medeleg mideleg mcounteren menvcfg "
+                  "pmpaddr0 pmpcfg0 mscratch mcause mtval satp sepc stvec scause stval "
+                  "sscratch sstatus sie sip stimecmp time cycle instret fcsr");
+}
+
+// C와 전처리를 거치는 어셈블리에서 같은 지시문을 쓴다.
+// 어셈블리의 일반 # 주석과 구별하도록 지시문 이름까지 확인한다.
+static int preprocessor(erow *row, int i) {
+    const char *s = row->render;
+    int start = i+1+strspn(s+i+1," \t");
+    int j = start;
+    while (isName(s[j])) j++;
+    if (!wordIn(s+start,j-start,"include define undef if ifdef ifndef elif else endif "
+                "error warning pragma line include_next import")) return i;
+    paint(row,i,j,HL_KEYWORD1);
+    if (wordIn(s+start,j-start,"include include_next import")) {
+        j += strspn(s+j," \t");
+        if (s[j]=='<') {
+            const char *end = strchr(s+j,'>');
+            if (end) return paint(row,j,end-s+1,HL_STRING);
+        }
+    }
+    return j;
+}
+
+// C와 어셈블리의 문자열, 주석, 숫자는 공통 규칙으로 읽는다.
+// 반환값은 다음 줄에서 이어 읽을 블록 주석 또는 따옴표의 상태다.
+static int highlightCode(erow *row, int state) {
+    const char *s = row->render;
+    int n = row->rsize, i = 0;
+    int assembly = E.syntax == SYNTAX_RISCV;
+    int opcode = assembly, first = 1;
+    while (i < n) {
+        if (state == '/' || (!state && s[i]=='/' && s[i+1]=='*')) {
+            int j = state ? i : i+2;
+            while (j < n && !(s[j]=='*' && s[j+1]=='/')) j++;
+            if (j == n) {
+                paint(row,i,n,HL_MLCOMMENT);
+                return '/';
+            }
+            i = paint(row,i,j+2,HL_MLCOMMENT);
+            state = 0;
+            continue;
+        }
+        if (!state && isspace((unsigned char)s[i])) { i++; continue; }
+        if (!state && first && s[i]=='#') {
+            int j = preprocessor(row,i);
+            if (j > i) {
+                i = j;
+                first = opcode = 0;
+                continue;
+            }
+        }
+        first = 0;
+        if (!state && ((s[i]=='/' && s[i+1]=='/') || (assembly && s[i]=='#'))) {
+            paint(row,i,n,HL_COMMENT);
+            break;
+        }
+        if (state || s[i]=='"' || s[i]=='\'') {
+            int j = i;
+            int quote = state ? state : s[j++];
+            state = 0;
+            while (j < n) {
+                if (s[j]=='\\') {
+                    if (++j == n) { state = quote; break; }
+                    j++;
+                } else if (s[j++] == quote) break;
+            }
+            i = paint(row,i,j,HL_STRING);
+            continue;
+        }
+        if (isdigit((unsigned char)s[i]) || (s[i]=='.' && isdigit((unsigned char)s[i+1]))) {
+            int j = numberEnd(s,i);
+            if (assembly && s[j]==':') i = paint(row,i,j+1,HL_KEYWORD2);
+            else i = paint(row,i,j,HL_NUMBER);
+            continue;
+        }
+        if (isName(s[i]) || (assembly && (s[i]=='.' || s[i]=='%'))) {
+            int j = i+1;
+            while (isName(s[j]) || (assembly && s[j]=='.')) j++;
+            int color = HL_NORMAL;
+            if (!assembly) {
+                color = cWord(s+i,j-i);
+            } else if (s[j]==':') {
+                // 레이블 뒤에 같은 줄의 명령이 올 수 있다.
+                j++;
+                color = HL_KEYWORD2;
+                opcode = 1;
+            } else {
+                // 첫 단어가 명령 또는 의사 명령이므로 확장 명령도 같은 색을 쓴다.
+                if (opcode || s[i]=='.' || s[i]=='%') color = HL_KEYWORD1;
+                else if (riscvRegister(s+i,j-i)) color = HL_KEYWORD2;
+                opcode = 0;
+            }
+            i = paint(row,i,j,color);
+            continue;
+        }
+        if (assembly && s[i]==';') opcode = 1;
+        i++;
+    }
+    return state;
+}
+
+// 달러 기호부터 변수 참조의 끝까지 찾는다. 괄호 안에서는 같은 종류의
+// 괄호가 중첩될 수 있다. 닫는 기호를 입력 중이면 현재 줄 끝에서 멈춘다.
+static int variableEnd(const char *s, int i, int make) {
+    int j = i+1;
+    if (!s[j]) return j;
+    if (s[j]=='(' || s[j]=='{') {
+        char open = s[j], close = open=='(' ? ')' : '}';
+        int depth = 1;
+        while (s[++j]) {
+            if (s[j] == open) depth++;
+            if (s[j] == close && --depth == 0) return j+1;
+        }
+        return j;
+    }
+    if (make || isdigit((unsigned char)s[j]) || strchr("@*#?$!-",s[j])) return j+1;
+    // 셸에서 단독으로 쓴 달러 기호는 그 뒤의 닫는 따옴표까지 삼키지 않는다.
+    if (!isName(s[j])) return j;
+    while (isName(s[j])) j++;
+    return j;
+}
+
+// Makefile의 규칙과 변수 대입은 왼쪽 이름을 보고 구별한다.
+// :=, ::=, +=, ?=, != 등은 모두 대입이며 레시피 줄은 셸에서 해석한다.
+static void makePrefix(erow *row) {
+    const char *s = row->render;
+    int start = strspn(s," \t");
+    int i = start;
+    while (s[i] && s[i]!='#' && s[i]!=':' && s[i]!='=') {
+        if (s[i]=='$') i = variableEnd(s,i,1);
+        else i++;
+    }
+    if (s[i]!=':' && s[i]!='=') return;
+    int end = i;
+    while (s[i]==':') i++;
+    int assign = s[i]=='=';
+    if (assign && end > start && strchr("+?!",s[end-1])) end--;
+    while (end > start && isspace((unsigned char)s[end-1])) end--;
+    paint(row,start,end,assign ? HL_KEYWORD2 : HL_KEYWORD1);
+}
+
+static int scriptWord(const char *s, int len, int make) {
+    if (make && wordIn(s,len,"include -include sinclude ifdef ifndef ifeq ifneq "
+                       "else endif define endef override export unexport private undefine vpath"))
+        return HL_KEYWORD1;
+    if (wordIn(s,len,"if then elif else fi for in do done while until case esac "
+                     "function select time coproc break continue return exit"))
+        return HL_KEYWORD1;
+    if (wordIn(s,len,"alias cd echo eval exec export false getopts local printf read "
+                     "readonly set shift source test trap true type umask unset wait "
+                     "declare typeset pwd pushd popd command unalias"))
+        return HL_KEYWORD2;
+    return HL_NORMAL;
+}
+
+// 셸에서 작은따옴표 안의 달러 기호는 문자 그대로다.
+// Make는 셸에 명령을 넘기기 전에 레시피 안의 변수도 먼저 치환한다.
+static int highlightScript(erow *row, int quote) {
+    const char *s = row->render;
+    int make = E.syntax == SYNTAX_MAKE;
+    int recipe = make && row->chars[0]=='\t';
+    if (make && !recipe) makePrefix(row);
+    int i = 0;
+    while (i < row->rsize) {
+        if (s[i]=='$' && (make || quote!='\'')) {
+            int end = variableEnd(s,i,make);
+            if (end > i+1) i = paint(row,i,end,HL_KEYWORD2);
+            else row->hl[i++] = quote ? HL_STRING : HL_NORMAL;
+        } else if (s[i]=='\\' && quote!='\'') {
+            int end = i+(i+1 < row->rsize ? 2 : 1);
+            if (quote) paint(row,i,end,HL_STRING);
+            i = end;
+        } else if (quote) {
+            if (s[i]==quote) quote = 0;
+            row->hl[i++] = HL_STRING;
+        } else if (s[i]=='\'' || s[i]=='"' || s[i]=='`') {
+            quote = s[i];
+            row->hl[i++] = HL_STRING;
+        } else if (s[i]=='#' && ((make && !recipe) || !i ||
+                   isspace((unsigned char)s[i-1]) || strchr(";|&()",s[i-1]))) {
+            paint(row,i,row->rsize,HL_COMMENT);
+            break;
+        } else if (isName(s[i]) || s[i]=='-') {
+            int j = i+1;
+            while (isName(s[j]) || s[j]=='-') j++;
+            if (row->hl[i]==HL_NORMAL) {
+                int color = scriptWord(s+i,j-i,make);
+                if (!make && s[j]=='=') color = HL_KEYWORD2;
+                if (isdigit((unsigned char)s[i])) color = HL_NUMBER;
+                paint(row,i,j,color);
+            }
+            i = j;
+        } else i++;
+    }
+    return make ? 0 : quote;
+}
+
+// 연달아 나온 같은 문자를 센다. Markdown은 여는 구분자의 종류와
+// 길이를 알아야 코드 블록의 끝을 정확히 판별할 수 있다.
+static int runLength(const char *p) {
+    int n = 1;
+    while (p[n] == *p) n++;
+    return n;
+}
+
+// 양수는 백틱, 음수는 물결표로 시작한 코드 블록이다.
+// 블록 안에서는 제목, 목록, 인라인 강조를 다시 해석하지 않는다.
+static int highlightMarkdown(erow *row, int fence) {
+    const char *s = row->render;
+    int n = row->rsize;
+    int i = strspn(s," \t");
+    if (i <= 3 && (s[i]=='`' || s[i]=='~')) {
+        int len = runLength(s+i);
+        int mark = s[i]=='`' ? len : -len;
+        const char *rest = s+i+len;
+        int closes = (fence > 0) == (mark > 0) && len >= abs(fence) &&
+                     rest[strspn(rest," \t\r")]=='\0';
+        if (len >= 3 && (!fence || closes)) {
+            paint(row,i,n,HL_KEYWORD2);
+            return fence ? 0 : mark;
+        }
+    }
+    if (fence) {
+        paint(row,0,n,HL_STRING);
+        return fence;
+    }
+    if (i == n) return 0;
+    if (s[i]=='#') {
+        int len = runLength(s+i);
+        if (len <= 6 && (!s[i+len] || isspace((unsigned char)s[i+len])))
+            paint(row,i,n,HL_KEYWORD1);
+    } else if (s[i]=='>') {
+        paint(row,i,n,HL_COMMENT);
+    } else if (strchr("-+*",s[i]) && s[i+1]==' ') {
+        row->hl[i++] = HL_KEYWORD1;
+    } else if (isdigit((unsigned char)s[i])) {
+        int j = i+strspn(s+i,"0123456789");
+        if ((s[j]=='.' || s[j]==')') && s[j+1]==' ')
+            i = paint(row,i,j+1,HL_KEYWORD1);
+    }
+
+    // 인라인 코드와 강조는 닫는 기호가 있을 때만 색을 바꾼다.
+    while (i < n) {
+        if (s[i]=='\\') {
+            i += 2;
+        } else if (s[i]=='[') {
+            const char *label = strchr(s+i+1,']');
+            const char *end = label && label[1]=='(' ? strchr(label+2,')') : NULL;
+            if (!end) { i++; continue; }
+            paint(row,i,label-s+1,HL_KEYWORD2);
+            i = paint(row,label-s+1,end-s+1,HL_STRING);
+        } else if (s[i]=='`' || s[i]=='*' || s[i]=='_') {
+            int len = runLength(s+i);
+            int j = i+len;
+            if (s[i]=='_' && i && isName(s[i-1])) { i = j; continue; }
+            while (j < n) {
+                if (s[j]!=s[i]) { j++; continue; }
+                int count = runLength(s+j);
+                if (count == len) break;
+                j += count;
+            }
+            if (j==n) i += len;
+            else i = paint(row,i,j+len,s[i]=='`' ? HL_STRING :
+                           (len==1 ? HL_KEYWORD2 : HL_KEYWORD1));
+        } else i++;
+    }
     return 0;
 }
 
-// render와 같은 길이의 hl 배열을 채운다.
-// p는 검사할 바이트를, i는 같은 위치의 강조 칸을 가리킨다.
+// 줄 끝 상태는 검색 강조와 독립적으로 보관한다. 빈 줄도 앞줄에서
+// 열린 주석, 따옴표, 코드 블록을 이어받는다.
+static int highlightLine(erow *row, int state) {
+    row->hl = realloc(row->hl,row->rsize+1);
+    memset(row->hl,HL_NORMAL,row->rsize+1);
+    switch (E.syntax) {
+    case SYNTAX_C:
+    case SYNTAX_RISCV: return highlightCode(row,state);
+    case SYNTAX_SHELL:
+    case SYNTAX_MAKE: return highlightScript(row,state);
+    case SYNTAX_MARKDOWN: return highlightMarkdown(row,state);
+    default: return 0;
+    }
+}
+
+// 다음 줄에 전달할 상태가 바뀐 동안만 다시 칠한다.
+// 반복문을 쓰므로 긴 파일 전체가 하나의 주석이어도 호출 스택이 늘지 않는다.
 void editorUpdateSyntax(erow *row) {
-    row->hl = realloc(row->hl,row->rsize);
-    memset(row->hl,HL_NORMAL,row->rsize);
-
-    if (E.syntax == NULL) return; /* 연결된 언어가 없으면 기본색을 유지한다. */
-
-    int i, prev_sep, in_string, in_comment;
-    char *p;
-    char **keywords = E.syntax->keywords;
-    char *scs = E.syntax->singleline_comment_start;
-    char *mcs = E.syntax->multiline_comment_start;
-    char *mce = E.syntax->multiline_comment_end;
-
-    // 첫 단어 앞의 공백을 건너뛴다.
-    p = row->render;
-    i = 0; /* 표시용 문자열 안의 바이트 위치 */
-    while(*p && isspace(*p)) {
-        p++;
-        i++;
+    int state = row->idx ? E.row[row->idx-1].hl_state : 0;
+    for (;;) {
+        int previous = row->hl_state;
+        state = highlightLine(row,state);
+        // 제어 문자는 주석이나 문자열 안에서도 터미널 명령으로 보내지 않는다.
+        for (int i = 0; i < row->rsize; i++) {
+            if (iscntrl((unsigned char)row->render[i])) row->hl[i] = HL_NONPRINT;
+        }
+        row->hl_state = state;
+        if (previous == state || row->idx+1 >= E.numrows) break;
+        row++;
     }
-    prev_sep = 1; /* 직전 문자가 구분자이면 새 단어를 시작할 수 있다. */
-    in_string = 0; /* 문자열 밖에서는 0, 안에서는 시작 따옴표를 보관한다. */
-    in_comment = 0; /* 여러 줄 주석 안에 있는가 */
-
-    // 이전 줄에서 닫히지 않은 주석은 이 줄에서도 이어진다.
-    if (row->idx > 0 && editorRowHasOpenComment(&E.row[row->idx-1]))
-        in_comment = 1;
-
-    while(*p) {
-        // 한 줄 주석의 시작 기호를 확인한다.
-        if (prev_sep && *p == scs[0] && *(p+1) == scs[1]) {
-            // 나머지 부분을 주석으로 표시한다.
-            // 여기서 size는 원문 길이이고 i는 표시용 위치이므로
-            // 앞에 탭이 있으면 두 값의 기준이 달라진다.
-            memset(row->hl+i,HL_COMMENT,row->size-i);
-            return;
-        }
-
-        // 여러 줄 주석은 닫는 구분자를 만날 때까지 상태를 유지한다.
-        if (in_comment) {
-            row->hl[i] = HL_MLCOMMENT;
-            if (*p == mce[0] && *(p+1) == mce[1]) {
-                row->hl[i+1] = HL_MLCOMMENT;
-                p += 2; i += 2;
-                in_comment = 0;
-                prev_sep = 1;
-                continue;
-            } else {
-                prev_sep = 0;
-                p++; i++;
-                continue;
-            }
-        } else if (*p == mcs[0] && *(p+1) == mcs[1]) {
-            row->hl[i] = HL_MLCOMMENT;
-            row->hl[i+1] = HL_MLCOMMENT;
-            p += 2; i += 2;
-            in_comment = 1;
-            prev_sep = 0;
-            continue;
-        }
-
-        // 여는 따옴표와 같은 종류의 따옴표가 나와야 문자열이 끝난다.
-        if (in_string) {
-            row->hl[i] = HL_STRING;
-            // 역슬래시 다음 글자는 이스케이프된 문자이므로
-            // 따옴표여도 문자열을 닫지 않는다.
-            if (*p == '\\') {
-                row->hl[i+1] = HL_STRING;
-                p += 2; i += 2;
-                prev_sep = 0;
-                continue;
-            }
-            if (*p == in_string) in_string = 0;
-            p++; i++;
-            continue;
-        } else {
-            if (*p == '"' || *p == '\'') {
-                in_string = *p;
-                row->hl[i] = HL_STRING;
-                p++; i++;
-                prev_sep = 0;
-                continue;
-            }
-        }
-
-        // 출력할 수 없는 바이트에는 별도 표시를 붙여 화면
-        // 갱신 단계에서 대체 문자로 그린다.
-        if (!isprint(*p)) {
-            row->hl[i] = HL_NONPRINT;
-            p++; i++;
-            prev_sep = 0;
-            continue;
-        }
-
-        // 단어 시작의 숫자, 숫자 뒤에 이어진 숫자나
-        // 소수점을 같은 색으로 표시한다.
-        if ((isdigit(*p) && (prev_sep || row->hl[i-1] == HL_NUMBER)) ||
-            (*p == '.' && i >0 && row->hl[i-1] == HL_NUMBER)) {
-            row->hl[i] = HL_NUMBER;
-            p++; i++;
-            prev_sep = 0;
-            continue;
-        }
-
-        // 단어의 시작에서만 키워드를 찾는다.
-        // 끝의 세로줄은 색상 표시이므로 비교 길이에서 뺀다.
-        if (prev_sep) {
-            int j;
-            for (j = 0; keywords[j]; j++) {
-                int klen = strlen(keywords[j]);
-                int kw2 = keywords[j][klen-1] == '|';
-                if (kw2) klen--;
-
-                if (!memcmp(p,keywords[j],klen) &&
-                    is_separator(*(p+klen)))
-                {
-                    // 뒤에도 구분자가 있어야 더 긴 식별자의 접두어를
-                    // 키워드로 잘못 칠하지 않는다.
-                    memset(row->hl+i,kw2 ? HL_KEYWORD2 : HL_KEYWORD1,klen);
-                    p += klen;
-                    i += klen;
-                    break;
-                }
-            }
-            if (keywords[j] != NULL) {
-                prev_sep = 0;
-                continue; /* 일치한 단어 전체를 이미 처리했다. */
-            }
-        }
-
-        // 일반 문자는 다음 위치에서 새 단어가 시작될 수 있는지만 기록한다.
-        prev_sep = is_separator(*p);
-        p++; i++;
-    }
-
-    // 여러 줄 주석이 이어지는지가 바뀌면 다음 줄의 시작 상태도 달라진다.
-    // 변경이 더 이상 전파되지 않을 때까지 뒤쪽 줄을 재귀적으로 다시 검사한다.
-    int oc = editorRowHasOpenComment(row);
-    if (row->hl_oc != oc && row->idx+1 < E.numrows)
-        editorUpdateSyntax(&E.row[row->idx+1]);
-    row->hl_oc = oc;
 }
 
 // 강조 종류를 터미널의 전경색 번호로 바꾼다.
@@ -538,26 +754,6 @@ int editorSyntaxToColor(int hl) {
     case HL_NUMBER: return 31;      /* 빨간색 */
     case HL_MATCH: return 34;      /* 파란색 */
     default: return 37;             /* 흰색 */
-    }
-}
-
-// 파일 이름과 일치하는 첫 번째 규칙을 E.syntax에 연결한다.
-// 점으로 시작한 패턴은 끝 위치도 확인한다.
-void editorSelectSyntaxHighlight(char *filename) {
-    for (unsigned int j = 0; j < HLDB_ENTRIES; j++) {
-        struct editorSyntax *s = HLDB+j;
-        unsigned int i = 0;
-        while(s->filematch[i]) {
-            char *p;
-            int patlen = strlen(s->filematch[i]);
-            if ((p = strstr(filename,s->filematch[i])) != NULL) {
-                if (s->filematch[i][0] != '.' || p[patlen] == '\0') {
-                    E.syntax = s;
-                    return;
-                }
-            }
-            i++;
-        }
     }
 }
 
@@ -613,12 +809,13 @@ void editorInsertRow(int at, char *s, size_t len) {
     E.row[at].chars = malloc(len+1);
     memcpy(E.row[at].chars,s,len+1);
     E.row[at].hl = NULL;
-    E.row[at].hl_oc = 0;
+    // 삽입 전 뒷줄이 받던 상태와 비교해 재검사가 필요한지 결정한다.
+    E.row[at].hl_state = at ? E.row[at-1].hl_state : 0;
     E.row[at].render = NULL;
     E.row[at].rsize = 0;
     E.row[at].idx = at;
-    editorUpdateRow(E.row+at);
     E.numrows++;
+    editorUpdateRow(E.row+at);
     E.dirty++;
 }
 
@@ -637,8 +834,10 @@ void editorDelRow(int at) {
     row = E.row+at;
     editorFreeRow(row);
     memmove(E.row+at,E.row+at+1,sizeof(E.row[0])*(E.numrows-at-1));
-    for (int j = at; j < E.numrows-1; j++) E.row[j].idx++;
     E.numrows--;
+    for (int j = at; j < E.numrows; j++) E.row[j].idx = j;
+    // 바로 앞줄이 달라졌으므로 삭제한 자리에 온 줄부터 다시 검사한다.
+    if (at < E.numrows) editorUpdateSyntax(E.row+at);
     E.dirty++;
 }
 
@@ -702,8 +901,8 @@ void editorRowAppendString(erow *row, char *s, size_t len) {
 void editorRowDelChar(erow *row, int at) {
     if (row->size <= at) return;
     memmove(row->chars+at,row->chars+at+1,row->size-at);
-    editorUpdateRow(row);
     row->size--;
+    editorUpdateRow(row);
     E.dirty++;
 }
 
@@ -779,7 +978,6 @@ void editorDelChar(void) {
         filecol = E.row[filerow-1].size;
         editorRowAppendString(&E.row[filerow-1],row->chars,row->size);
         editorDelRow(filerow);
-        row = NULL;
         if (E.cy == 0)
             E.rowoff--;
         else
@@ -797,7 +995,6 @@ void editorDelChar(void) {
         else
             E.cx--;
     }
-    if (row) editorUpdateRow(row);
     E.dirty++;
 }
 
@@ -827,6 +1024,8 @@ int editorOpen(char *filename) {
     while((linelen = getline(&line,&linecap,fp)) != -1) {
         if (linelen && (line[linelen-1] == '\n' || line[linelen-1] == '\r'))
             line[--linelen] = '\0';
+        if (!E.numrows && E.syntax==SYNTAX_NONE && shellShebang(line))
+            E.syntax = SYNTAX_SHELL;
         editorInsertRow(E.numrows,line,linelen);
     }
     free(line);
@@ -946,6 +1145,7 @@ void editorRefreshScreen(void) {
                         sym = '?';
                     abAppend(&ab,&sym,1);
                     abAppend(&ab,"\x1b[0m",4);
+                    current_color = -1;
                 } else if (hl[j] == HL_NORMAL) {
                     if (current_color != -1) {
                         abAppend(&ab,"\x1b[39m",5);
@@ -1321,7 +1521,7 @@ void initEditor(void) {
     E.row = NULL;
     E.dirty = 0;
     E.filename = NULL;
-    E.syntax = NULL;
+    E.syntax = SYNTAX_NONE;
     updateWindowSize();
     signal(SIGWINCH, handleSigWinCh);
 }
